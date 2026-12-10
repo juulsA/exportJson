@@ -230,7 +230,7 @@ procedure( ibomDefaultConfig()
             "  },"
             "  \"settings\": {"
             "    \"exportInnerLayers\": false,"
-            "    \"renderViaHoles\": false,"
+            "    \"renderViaHoles\": true,"
             "    \"excludeDNP\": false,"
             "    \"exportCopperTexts\": true,"
             "    \"exportThieving\": true,"
