@@ -384,11 +384,18 @@ procedure( ibomOutputDir( dir )
 ; Variants.lst -> list( variants alternateParts )
 ;   variants:       table variant -> list of placed refdes
 ;   alternateParts: table variant -> table refdes -> table property -> value
+;
+; Alternate part entries may span several lines, e.g.
+;   (R5 PART_NUMBER="12345" VALUE="10k"
+;    TOLERANCE="1%" )
+; They are collected until the closing bracket and parsed afterwards.
 procedure( ibomReadVariants( file )
-    let( ( (state "findVariant") pattern trimPattern port line trimmed subStrings
-           currentVariant variants alternateParts parts properties refDes symbols keyValue )
+    let( ( (state "findVariant") pattern trimPattern leadingPattern lineEndPattern port line trimmed
+           subStrings currentVariant variants alternateParts parts symbols placed (partText nil) part )
         pattern = pcreCompile( "[(\")]" )
         trimPattern = pcreCompile( "^\\s+|\\s+$" )
+        leadingPattern = pcreCompile( "^\\s+" )
+        lineEndPattern = pcreCompile( "[\\r\\n]+$" )
 
         port = infile( file )
         unless( port
@@ -422,31 +429,46 @@ procedure( ibomReadVariants( file )
                         if( trimmed == ")" then
                             state = "awaitEndCondition"
                         else
-                            symbols = append( symbols parseString( line ) )
+                            symbols = append( symbols parseString( trimmed " \t" ) )
                         )
                     )
                     ( "awaitEndCondition"
-                        if( trimmed == ")" then
-                            symbols = remove( ")" symbols )
-                            variants[currentVariant] = mapcar( lambda( ( s ) pcreReplace( pattern s "" 0 ) ) symbols )
-                            alternateParts[currentVariant] = parts
-                            parts = makeTable( "parts" nil )
-                            state = "findVariant"
-                        else
-                            ; variant specific part information: (REFDES KEY="value" ...)
-                            subStrings = parseString( line )
-                            when( length( subStrings ) > 1
-                                refDes = pcreReplace( pattern car( subStrings ) "" 0 )
-                                properties = makeTable( "properties" nil )
-                                foreach( subString subStrings
-                                    keyValue = parseString( subString "=" )
-                                    when( length( keyValue ) == 2
-                                        properties[car( keyValue )] = pcreReplace( pattern cadr( keyValue ) "" 0 )
+                        cond(
+                            ; continuation line of an alternate part entry
+                            ( partText
+                                partText = strcat( partText
+                                                   pcreReplace( lineEndPattern
+                                                                pcreReplace( leadingPattern line "" 0 ) "" 0 ) )
+                            )
+                            ; end of the variant
+                            ( trimmed == ")"
+                                ; clean refdes, drop duplicates (alternate parts may also be in the base list)
+                                placed = nil
+                                foreach( symbol remove( ")" symbols )
+                                    symbol = pcreReplace( pattern symbol "" 0 )
+                                    unless( member( symbol placed )
+                                        placed = cons( symbol placed )
                                     )
                                 )
-                                parts[refDes] = properties
-                                symbols = append( symbols list( car( subStrings ) ) )
+                                variants[currentVariant] = reverse( placed )
+                                alternateParts[currentVariant] = parts
+                                parts = makeTable( "parts" nil )
+                                state = "findVariant"
                             )
+                            ; start of an alternate part entry: (REFDES KEY="value" ...)
+                            ( pcreMatchp( "^\\(" trimmed )
+                                partText = pcreReplace( lineEndPattern pcreReplace( leadingPattern line "" 0 ) "" 0 )
+                            )
+                        )
+
+                        ; parse the entry as soon as its bracket is closed
+                        when( partText && ibomVariantPartComplete( partText )
+                            part = ibomParseVariantPart( partText )
+                            when( car( part )
+                                parts[car( part )] = cadr( part )
+                                symbols = append( symbols list( car( part ) ) )
+                            )
+                            partText = nil
                         )
                     )
                 )
@@ -454,6 +476,79 @@ procedure( ibomReadVariants( file )
             close( port )
         )
         list( variants alternateParts )
+    )
+)
+
+; t if all brackets outside of quoted values are closed
+procedure( ibomVariantPartComplete( text )
+    let( ( (depth 0) (inQuote nil) ch )
+        for( i 1 strlen( text )
+            ch = substring( text i 1 )
+            cond(
+                ( ch == "\""           inQuote = !inQuote )
+                ( inQuote              nil )
+                ( ch == "("            depth = depth + 1 )
+                ( ch == ")"            depth = depth - 1 )
+            )
+        )
+        !inQuote && depth <= 0
+    )
+)
+
+; "(REFDES KEY="value" KEY2="value with spaces" )" -> list( refDes propertiesTable )
+; quoted values are taken as they are, unquoted values up to the next blank
+procedure( ibomParseVariantPart( text )
+    let( ( (inQuote nil) (token "") (key nil) (value "") (refDes nil) properties ch )
+        properties = makeTable( "properties" nil )
+
+        ; a trailing blank flushes the last token
+        text = strcat( text " " )
+
+        for( i 1 strlen( text )
+            ch = substring( text i 1 )
+            cond(
+                ; inside a quoted value
+                ( inQuote
+                    if( ch == "\"" then
+                        when( key
+                            properties[key] = value
+                        )
+                        key = nil
+                        inQuote = nil
+                    else
+                        value = strcat( value ch )
+                    )
+                )
+                ; start of a quoted value
+                ( ch == "\""
+                    inQuote = t
+                    value = ""
+                )
+                ; end of a key
+                ( ch == "="
+                    key = token
+                    token = ""
+                )
+                ; separators: end of refdes or of an unquoted value
+                ( member( ch '( " " "\t" "(" ")" ) )
+                    when( token != ""
+                        if( key then
+                            properties[key] = token
+                            key = nil
+                        else
+                            unless( refDes
+                                refDes = token
+                            )
+                        )
+                        token = ""
+                    )
+                )
+                ( t
+                    token = strcat( token ch )
+                )
+            )
+        )
+        list( refDes properties )
     )
 )
 
