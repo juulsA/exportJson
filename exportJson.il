@@ -1,2850 +1,469 @@
-axlCmdRegister( "exportJson" `exportJson )
+;; ===========================================================================
+;; exportJson.il  -  Allegro -> InteractiveHtmlBom (iBOM) JSON export
+;;
+;; Written with Claude (Anthropic AI assistant) as a rewrite of an earlier
+;; string-based implementation. The geometry handling (arcs, SVG paths,
+;; footprint bounding boxes, pads) follows the original implementation.
+;;
+;; Requires jsonDecode.il and jsonEncode.il to be loaded first.
+;;
+;; The export data is built as SKILL tables/lists and written by jsonEncode,
+;; so escaping, commas and indentation are handled in one place.
+;;
+;; Usage (Allegro command line: "exportJson", or SKILL):
+;;   exportJson()
+;;   exportJson( ?config "ibomConfig.json" )
+;;   exportJson( ?exportInnerLayers t ?renderViaHoles t ?rev "B" ?company "ACME" )
+;;   exportJsonWriteDefaultConfig( "ibomConfig.json" )   ; config template
+;;
+;; Output: <working dir>/json/<design>.json, or one file per variant
+;;         (<design>_<variant>.json) if a Variants.lst exists.
+;;
+;; Configuration (see config.json for all options):
+;;   silkscreen, fabrication   layer mapping of the drawings
+;;   boardOutline              layers of the board outline and cutouts
+;;   placeBound                place bound layers (footprint bounding boxes)
+;;   settings                  export options, precision, output directory ...
+;;   metadata                  revision and company ("" -> asked at export)
+;;   bom                       value property, exported properties, pin 1 names
+;;
+;; Priority of every option:
+;;   1. keyword argument of the call    (e.g. ?rev "B", ?excludeDNP nil)
+;;   2. config file                     (?config "config.json")
+;;   3. built-in default                (identical to the delivered config.json)
+;; Revision and company are asked for if they are empty in all three.
+;; ===========================================================================
 
-procedure( addMetadata( dsnName rev company )
-    let( ( metadata )
+axlCmdRegister( "exportJson" 'exportJson )
 
-        when( rev == ""
-            rev = axlUIPrompt( strcat( "Enter Revision for " dsnName ":" ) )
+; padstack cache, reset for every exported file
+ibomPadstackCache = nil
+
+; number format for svg paths, set from the precision setting for every file
+ibomFloatFormat = "%.6f"
+
+
+;; ---------------------------------------------------------------------------
+;; Public functions
+;; ---------------------------------------------------------------------------
+
+; Keyword arguments default to 'unset, so that an explicitly passed nil
+; (e.g. ?excludeDNP nil) can be told apart from "not passed".
+procedure( exportJson( @key (exportInnerLayers 'unset) (renderViaHoles 'unset) (excludeDNP 'unset)
+                            (pcbLinewidth 'unset) (fabricationLayerLinewidth 'unset) (silkscreenLayerLinewidth 'unset)
+                            (margin 'unset) (rev nil) (company nil) (config nil) )
+    let( ( defaults defaultSettings layerMapping settings opts visList
+           variantInfo variants alternateParts placed (variantCount 0) )
+
+        defaults = ibomDefaultConfig()
+        defaultSettings = defaults->settings
+        layerMapping = ibomLoadConfig( config defaults )
+
+        ; settings of the config file (nil without config: defaults are used)
+        settings = when( config layerMapping->settings )
+
+        ; margin = ( ( left bottom ) ( right top ) )
+        when( margin == 'unset
+            margin = list(
+                list( ibomConfigSetting( settings defaultSettings 'marginLeft )
+                      ibomConfigSetting( settings defaultSettings 'marginBottom ) )
+                list( ibomConfigSetting( settings defaultSettings 'marginRight )
+                      ibomConfigSetting( settings defaultSettings 'marginTop ) )
+            )
         )
 
-        when( company == ""
-            company =  axlUIPrompt( "Enter company name:" )
+        ; all options in one place, passed down to the export functions
+        ; priority: keyword argument > config file > built-in default
+        opts = list( nil
+            'exportInnerLayers          ibomOption( exportInnerLayers settings defaultSettings 'exportInnerLayers )
+            'renderViaHoles             ibomOption( renderViaHoles settings defaultSettings 'renderViaHoles )
+            'excludeDNP                 ibomOption( excludeDNP settings defaultSettings 'excludeDNP )
+            'pcbLinewidth               ibomWidthSetting( ibomOption( pcbLinewidth settings defaultSettings
+                                                                      'pcbLinewidth ) )
+            'fabricationLayerLinewidth  ibomWidthSetting( ibomOption( fabricationLayerLinewidth settings defaultSettings
+                                                                      'fabricationLayerLinewidth ) )
+            'silkscreenLayerLinewidth   ibomWidthSetting( ibomOption( silkscreenLayerLinewidth settings defaultSettings
+                                                                      'silkscreenLayerLinewidth ) )
+            'margin                     mapcar( lambda( ( pt ) mapcar( lambda( ( v ) float( v || 0.0 ) ) pt ) ) margin )
+
+            ; revision / company: argument > config > asked at export (nil)
+            'rev                        ibomNonEmpty( rev ) || ibomNonEmpty( layerMapping->metadata->revision )
+            'company                    ibomNonEmpty( company ) || ibomNonEmpty( layerMapping->metadata->company )
+            'layerMapping               layerMapping
+
+            ; settings without keyword argument: config file, else defaults
+            'exportCopperTexts  ibomConfigSetting( settings defaultSettings 'exportCopperTexts )
+            'exportThieving     ibomConfigSetting( settings defaultSettings 'exportThieving )
+            'exportNoNetCopper  ibomConfigSetting( settings defaultSettings 'exportNoNetCopper )
+            'precision          ibomPrecisionSetting( ibomConfigSetting( settings defaultSettings 'precision ) )
+            'prettyPrint        ibomConfigSetting( settings defaultSettings 'prettyPrint )
+            'variantFile        ibomNonEmpty( ibomConfigSetting( settings defaultSettings 'variantFile ) )
+            'outputDir          ibomNonEmpty( ibomConfigSetting( settings defaultSettings 'outputDir ) )
+            'dummyNetName       ibomNonEmpty( ibomConfigSetting( settings defaultSettings 'dummyNetName ) )
+
+            ; board outline and place bound layers
+            'outlineLayers      ibomStringList( layerMapping->boardOutline->layers )
+            'cutoutLayers       ibomStringList( layerMapping->boardOutline->cutouts )
+            'placeBoundTop      ibomNonEmpty( layerMapping->placeBound->F )
+            'placeBoundBottom   ibomNonEmpty( layerMapping->placeBound->B )
+
+            ; bom
+            'valueProperty      ibomNonEmpty( layerMapping->bom->valueProperty ) || "VALUE"
+            'extraFields        ibomStringList( layerMapping->bom->extraFields )
+            'pin1Names          ibomStringList( layerMapping->bom->pin1Names )
         )
 
-        rev = strcat( "\"" rev "\"" )
-        company = strcat( "\"" company "\"" )
+        when( opts->excludeDNP
+            warn( "Outlines and texts of non-placed components are ignored ...\n" )
+        )
 
-        dsnName = strcat( "\"" upperCase( dsnName ) "\"" )
+        visList = axlVisibleGet()
 
-        currentTime = timeToTm( stringToTime( getCurrentTime() ) )
-        day = sprintf( nil "%d" currentTime->tm_mday )
-        month = sprintf( nil "%d" currentTime->tm_mon + 1 )
-        year = sprintf( nil "%d" currentTime->tm_year - 100 )
-        currentDate = strcat( "\"" day "." month "." year "\"" )
+        ; restore view, selection and find filter even if the export fails
+        unwindProtect(
+            progn(
+                when( opts->variantFile && isFile( opts->variantFile )
+                    variantInfo = ibomReadVariants( opts->variantFile )
+                    variants = car( variantInfo )
+                    alternateParts = cadr( variantInfo )
 
-        metadata = strcat(
-            "\"metadata\": {\n"
-            "\t\"title\": " dsnName ",\n",
-            "\t \"revision\": " rev ",\n"
-            "\t\"company\": " company ",\n"
-            "\t\"date\": " currentDate "\n"
+                    foreach( variant variants
+                        printf( "Exporting .json for variant: %s\n" variant )
+                        variantCount = variantCount + 1
+
+                        ; placed components of this variant, by refdes
+                        placed = makeTable( "placed" nil )
+                        foreach( refdes variants[variant]
+                            placed[refdes] = t
+                        )
+                        ibomWriteJsonFile( opts variant placed alternateParts[variant] )
+                    )
+                )
+
+                when( variantCount == 0
+                    warn( "No variants found (%s), exporting entire design ...\n" opts->variantFile || "no variant file" )
+                    ibomWriteJsonFile( opts nil nil nil )
+                )
+            )
+            progn(
+                axlClearSelSet()
+                axlSetFindFilter( ?enabled list( "noall" "alltypes" ) ?onButtons list( "alltypes" ) )
+                axlVisibleSet( visList )
+            )
+        )
+        t
+    )
+)
+
+; write the default configuration as template file
+procedure( exportJsonWriteDefaultConfig( file )
+    jsonEncode( ibomDefaultConfig() file ?nilAs 'false )
+    printf( "Default configuration written to %s\n" file )
+    t
+)
+
+
+;; ---------------------------------------------------------------------------
+;; Configuration
+;; ---------------------------------------------------------------------------
+
+procedure( ibomDefaultConfig()
+    ; generated from config.json - keep both in sync
+    jsonDecodeString(
+        strcat(
+            "{"
+            "  \"silkscreen\": {"
+            "    \"F\": {"
+            "      \"layers\": ["
+            "        \"BOARD GEOMETRY/SILKSCREEN_TOP\","
+            "        \"PACKAGE GEOMETRY/SILKSCREEN_TOP\","
+            "        \"REF DES/SILKSCREEN_TOP\","
+            "        \"COMPONENT VALUE/SILKSCREEN_TOP\""
+            "      ],"
+            "      \"refdes\": \"REF DES/SILKSCREEN_TOP\","
+            "      \"value\": \"COMPONENT VALUE/SILKSCREEN_TOP\""
+            "    },"
+            "    \"B\": {"
+            "      \"layers\": ["
+            "        \"BOARD GEOMETRY/SILKSCREEN_BOTTOM\","
+            "        \"PACKAGE GEOMETRY/SILKSCREEN_BOTTOM\","
+            "        \"REF DES/SILKSCREEN_BOTTOM\","
+            "        \"COMPONENT VALUE/SILKSCREEN_BOTTOM\""
+            "      ],"
+            "      \"refdes\": \"REF DES/SILKSCREEN_BOTTOM\","
+            "      \"value\": \"COMPONENT VALUE/SILKSCREEN_BOTTOM\""
+            "    }"
+            "  },"
+            "  \"fabrication\": {"
+            "    \"F\": {"
+            "      \"layers\": ["
+            "        \"BOARD GEOMETRY/ASSEMBLY_TOP\","
+            "        \"PACKAGE GEOMETRY/ASSEMBLY_TOP\","
+            "        \"REF DES/ASSEMBLY_TOP\","
+            "        \"COMPONENT VALUE/ASSEMBLY_TOP\""
+            "      ],"
+            "      \"refdes\": \"REF DES/ASSEMBLY_TOP\","
+            "      \"value\": \"COMPONENT VALUE/ASSEMBLY_TOP\""
+            "    },"
+            "    \"B\": {"
+            "      \"layers\": ["
+            "        \"BOARD GEOMETRY/ASSEMBLY_BOTTOM\","
+            "        \"PACKAGE GEOMETRY/ASSEMBLY_BOTTOM\","
+            "        \"REF DES/ASSEMBLY_BOTTOM\","
+            "        \"COMPONENT VALUE/ASSEMBLY_BOTTOM\""
+            "      ],"
+            "      \"refdes\": \"REF DES/ASSEMBLY_BOTTOM\","
+            "      \"value\": \"COMPONENT VALUE/ASSEMBLY_BOTTOM\""
+            "    }"
+            "  },"
+            "  \"boardOutline\": {"
+            "    \"layers\": ["
+            "      \"BOARD GEOMETRY/OUTLINE\""
+            "    ],"
+            "    \"cutouts\": ["
+            "      \"BOARD GEOMETRY/CUTOUT\""
+            "    ]"
+            "  },"
+            "  \"placeBound\": {"
+            "    \"F\": \"PACKAGE GEOMETRY/PLACE_BOUND_TOP\","
+            "    \"B\": \"PACKAGE GEOMETRY/PLACE_BOUND_BOTTOM\""
+            "  },"
+            "  \"settings\": {"
+            "    \"exportInnerLayers\": false,"
+            "    \"renderViaHoles\": false,"
+            "    \"excludeDNP\": false,"
+            "    \"exportCopperTexts\": true,"
+            "    \"exportThieving\": true,"
+            "    \"exportNoNetCopper\": true,"
+            "    \"pcbLinewidth\": \"design\","
+            "    \"fabricationLayerLinewidth\": \"design\","
+            "    \"silkscreenLayerLinewidth\": \"design\","
+            "    \"marginTop\": 0.0,"
+            "    \"marginRight\": 0.0,"
+            "    \"marginBottom\": 0.0,"
+            "    \"marginLeft\": 0.0,"
+            "    \"precision\": 6,"
+            "    \"prettyPrint\": true,"
+            "    \"variantFile\": \"Variants.lst\","
+            "    \"outputDir\": \"json\","
+            "    \"dummyNetName\": \"Dummy\""
+            "  },"
+            "  \"metadata\": {"
+            "    \"revision\": \"\","
+            "    \"company\": \"\""
+            "  },"
+            "  \"bom\": {"
+            "    \"valueProperty\": \"VALUE\","
+            "    \"extraFields\": [],"
+            "    \"pin1Names\": ["
+            "      \"1\","
+            "      \"A\","
+            "      \"A1\""
+            "    ]"
+            "  }"
             "}"
         )
+        ?falseValue 'false
+        ?nullValue 'null
     )
 )
 
-procedure( addIndent( string @optional ( tabs 1 ) )
-    let( ( ( indentedStrings 'unbound ) ( indent "" ) )
-
-        for( i 1 tabs
-            indent = strcat( indent "\t" )
-        )
-
-        lines = parseString( string "\n" )
-        foreach( line lines
-            if( boundp( 'indentedStrings ) then
-                tconc( indentedStrings strcat( indent line ) )
-            else
-                indentedStrings = tconc( nil strcat( indent line ) )
+procedure( ibomLoadConfig( file defaults )
+    let( ( config )
+        if( file then
+            unless( isFile( file )
+                error( "exportJson: config file '%s' not found\n" file )
             )
-        )
-        indentedStrings = buildString( car( indentedStrings ) "\n" )
-    )
-)
-
-; ### segment
-
-; ```js
-; {
-;   "type": "segment",
-;   "start": [x, y],
-;   "end": [x, y],
-;   "width": width,
-; }
-; ```
-
-procedure( addLine( segment width @optional ( isEtch nil ) ( netName nil) )
-    let( ( extents xStart yStart xEnd yEnd element )
-        extents = segment->startEnd
-
-        xStart = caar( extents )
-        yStart = -cadar( extents ) ; multiply by -1, s. ibom y convention
-
-        xEnd = caadr( extents )
-        yEnd = -cadadr( extents ) ; multiply by -1, s. ibom y convention
-
-        if( isEtch then
-
-            unless( netName
-                netName = segment->net->name
+            config = jsonDecode( file ?falseValue 'false ?nullValue 'null )
+            unless( tablep( config )
+                error( "exportJson: config file '%s' must contain a JSON object\n" file )
             )
-
-            element = strcat(
-                "{\n\t\"net\": \"" netName "\",\n"
+            ; missing sections and keys are taken from the defaults
+            ; (settings are not merged: missing settings use the keyword arguments)
+            foreach( section '(silkscreen fabrication boardOutline placeBound metadata bom)
+                config[section] = ibomMergeSection( config[section] defaults[section] )
             )
-
-            width = segment->width
+            config
         else
-            element = "{\n\t\"type\": \"segment\",\n"
-        )
-
-        element = strcat(
-            element
-            "\t\"start\": [" sprintf( nil "%f" xStart ) ", " sprintf( nil "%f" yStart ) "],\n"
-            "\t\"end\": [" sprintf( nil "%f" xEnd ) ", " sprintf( nil "%f" yEnd ) "],\n"
-            "\t\"width\": " sprintf( nil "%f" width ) "\n"
-            "}"
+            defaults
         )
     )
 )
 
-; ### circle
+; fill missing keys of a config section from the default section
+procedure( ibomMergeSection( section default )
+    if( tablep( section ) then
+        foreach( key default
+            unless( section[key]
+                section[key] = default[key]
+            )
+        )
+        section
+    else
+        default
+    )
+)
 
-; ```js
-; {
-;   "type": "circle",
-;   "start": [x, y],
-;   "radius": radius,
-;   // Optional boolean, defaults to 0
-;   "filled": 0,
-;   // Line width (only has effect for non-filled shapes)
-;   "width": width,
-; }
-; ```
+; setting from the config file, else from the default config
+procedure( ibomConfigSetting( settings defaultSettings key )
+    ibomSetting( settings key ibomSetting( defaultSettings key nil ) )
+)
 
-procedure( addCircle( segment width )
-    let( ( xy xStart yStart radius element )
-        xy = segment->xy
-        xStart = car( xy )
-        yStart = -cadr( xy )
-        radius = segment->radius
+; keyword argument if passed, else config file, else default config
+procedure( ibomOption( argument settings defaultSettings key )
+    if( argument == 'unset then
+        ibomConfigSetting( settings defaultSettings key )
+    else
+        argument
+    )
+)
 
-        element = strcat(
-            "{\n"
-            "\t\"type\": \"circle\",\n"
-            "\t\"start\": [" sprintf( nil "%f" xStart ) ", " sprintf( nil "%f" yStart ) "],\n"
-            "\t\"radius\": " sprintf( nil "%f" radius ) ",\n"
-            "\t\"width\": " sprintf( nil "%f" width ) "\n"
-            "}"
+; read a setting; 'false -> nil, missing/null -> default
+procedure( ibomSetting( settings key default )
+    let( ( (value settings && settings[key]) )
+        cond(
+            ( value == 'false                  nil )
+            ( null( value ) || value == 'null  default )
+            ( t                                value )
         )
     )
 )
 
-; ### arc
-
-; ```js
-; {
-;   "type": "arc",
-;   "width": width,
-;   // SVG path of the arc given as 'd' attribute of svg spec.
-;   // If this parameter is specified everything below it is ignored.
-;   "svgpath": svgpath,
-;   "start": [x, y], // arc center
-;   "radius": radius,
-;   "startangle": angle1,
-;   "endangle": angle2,
-; }
-; ```
-
-procedure( addArc( segment width @optional ( isEtch nil ) ( netName nil ) )
-    let( ( xy xCenter yCenter radius extents xStart yStart xEnd yEnd cw angle1 angle2 startAngle endAngle element )
-        xy = segment->xy
-        xCenter = car( xy )
-        yCenter = -cadr( xy )
-
-        radius = segment->radius
-
-        extents = segment->startEnd
-
-        xStart = caar( extents )
-        yStart = -cadar( extents ) ; multiply by -1, s. ibom y convention
-
-        xEnd = caadr( extents )
-        yEnd = -cadadr( extents ) ; multiply by -1, s. ibom y convention
-
-        cw = segment->isClockwise
-
-        ;width = 0.1 ;segment->width
-
-        angle1 =  axlRadToDeg( atan2( ( yStart - yCenter ), ( xStart - xCenter ) ) )
-
-
-        if( !segment->isCircle then
-            ; convert to positive angle
-            when( negativep( angle1 )
-                angle1 = angle1 + 360
-            )
-
-            angle2 = axlRadToDeg( atan2( ( yEnd - yCenter ), ( xEnd - xCenter ) ) )
-
-            ; convert to positive angle
-            when( negativep( angle2 )
-                angle2 = angle2 + 360
-            )
-
-            ; map the correct angles
-            if( ( angle2 - angle1 ) > 0 then
-                if( cw then
-                    startAngle = angle1
-                    endAngle = angle2
-                else
-                    startAngle = angle2
-                    endAngle = angle1
-                )
-
-                ; if arc is a circle, but not marked as a circle ...
-                when( startAngle == endAngle
-                    endAngle = endAngle + 360.0
-                )
-            else
-                if( cw then
-                    startAngle = angle1
-                    endAngle = angle2
-                else
-                    startAngle = angle2
-                    endAngle = angle1
-                )
-
-                ; if arc is a circle, but not marked as a circle ...
-                when( startAngle == endAngle
-                    startAngle = startAngle + 360.0
-                )
-            )
-        else
-            startAngle = angle1;
-            endAngle = angle1 + 360.0;
-        )
-
-        if( isEtch then
-            unless( netName
-                netName = segment->net->name
-            )
-            element = strcat(
-                "{\n\t\"net\": \"" netName "\",\n"
-                "\t\"center\": [" sprintf( nil "%f" xCenter ) ", " sprintf( nil "%f" yCenter ) "],\n"
-            )
-
-            width = segment->width
-        else
-            element = strcat(
-                "{\n\t\"type\": \"arc\",\n"
-                "\t\"start\": [" sprintf( nil "%f" xCenter ) ", " sprintf( nil "%f" yCenter ) "],\n"
-            )
-        )
-
-        element = strcat(
-            element
-
-            "\t\"radius\": " sprintf( nil "%f" radius ) ",\n"
-            "\t\"startangle\": " sprintf( nil "%f" startAngle ) ",\n"
-            "\t\"endangle\": " sprintf( nil "%f" endAngle ) ",\n"
-            "\t\"width\": " sprintf( nil "%f" width ) "\n"
-            "}"
-        )
+; line width setting: nil/"design" -> nil (use design values), number -> float
+procedure( ibomWidthSetting( value )
+    cond(
+        ( null( value ) || value == "design"  nil )
+        ( numberp( value )                    float( value ) )
+        ( t error( "exportJson: invalid line width %L (number or \"design\" expected)\n" value ) )
     )
 )
 
-procedure( parseSegment( segment width @optional ( isEtch nil ) ( netName nil ) )
-    let( ( element )
-        case( segment->objType
-            (
-                "line"
-                element = addLine( segment width isEtch netName )
-            )
-            (
-                "arc"
-                ; Typo?! Sometimes a shape is a circle, but isCircle is nil ... why?!
-                if( segment->isCircle && !isEtch then ; || car( segment->startEnd ) == cadr( segment->startEnd ) then
-                    element = addCircle( segment width )
-                else
-                    element = addArc( segment width isEtch netName )
-                )
-            )
-            (
-                t
-                warn( "Unknown segment ...\n")
-            )
-        )
-        element
+; number of decimal places: integer 0 ... 12
+procedure( ibomPrecisionSetting( value )
+    cond(
+        ( null( value )                                   6 )
+        ( fixp( value ) && value >= 0 && value <= 12      value )
+        ( t error( "exportJson: invalid precision %L (integer 0 ... 12 expected)\n" value ) )
     )
 )
 
-procedure( addText( object @optional ( textType t ) )
-    let( ( xy x y angle attr alignment justify textBlock height width thickness text element )
-        xy = object->xy
-        x = xCoord( xy )
-        y = -yCoord( xy )
-
-        ; get rotation
-        angle = object->rotation
-
-        ; check, if text is mirrored
-        if( object->isMirrored then
-            attr = "\"mirrored\""
-        else
-            attr = ""
-        )
-
-        ; get text alignment
-        alignment = object->justify
-
-        case( alignment
-            (
-                "LEFT"
-                justify = "[-1, 1]"
-            )
-            (
-                "RIGHT"
-                justify = "[1, 1]"
-            )
-            (
-                "CENTER"
-                justify = "[0, 1]"
-            )
-            (
-                t
-                justify = "[0, 1]"
-            )
-        )
-
-        case( textType
-            (
-                "refdes"
-                type = ",\n\t\"ref\": 1\n"
-            )
-            (
-                "value"
-                type = ",\n\t\"val\": 1\n"
-            )
-            (
-                t
-                type = "\n"
-            )
-        )
-
-        ; get text parameters
-        textBlock = axlGetParam( strcat( "paramTextBlock:" object->textBlock ) )
-        height = textBlock->height
-        width = textBlock->width
-        thickness = textBlock->photoWidth
-
-        ; escape " correctly"
-        pattern = pcreCompile("[\\\"]")
-        text = pcreReplace( pattern object->text "\\\\\"" 0 )
-
-        element = strcat(
-            "{\n"
-            "\t\"pos\": [" sprintf( nil "%f" x ) ", " sprintf( nil "%f" y ) "],\n"
-            "\t\"text\": \"" text "\",\n"
-            "\t\"height\":  " sprintf( nil "%f" height ) ",\n"
-            "\t\"width\": " sprintf( nil "%f" width ) ",\n"
-            "\t\"justify\": " justify ",\n"
-            "\t\"thickness\": " sprintf( nil "%f" thickness ) ",\n"
-            "\t\"attr\": [" attr "],\n"
-            "\t\"angle\": " sprintf( nil "%f" angle )
-            type
-            "}"
-        )
+; string or list of strings -> list of strings
+procedure( ibomStringList( value )
+    cond(
+        ( null( value )    nil )
+        ( stringp( value ) list( value ) )
+        ( listp( value )   setof( item value stringp( item ) && item != "" ) )
+        ( t error( "exportJson: list of layer/property names expected, got %L\n" value ) )
     )
 )
 
-procedure( addCopperTexts( layer )
-    let( ( dsn texts text textBlock width pathLists pathList segments isFirst endPoint xStart yStart xEnd yEnd net element previousPoint (copperTexts 'unbound) )
-        dsn = axlDBGetDesign()
-        texts = dsn->text
+; non-empty string or nil
+procedure( ibomNonEmpty( value )
+    when( stringp( value ) && value != ""
+        value
+    )
+)
 
-        foreach( text texts
+; output directory: absolute path, or relative to the working directory
+procedure( ibomOutputDir( dir )
+    unless( dir
+        dir = "json"
+    )
+    if( pcreMatchp( "^(/|\\\\|[A-Za-z]:)" dir ) then
+        dir
+    else
+        strcat( getWorkingDir() "/" dir )
+    )
+)
 
-            when( text->layer == layer
-                ; get text parameters
-                textBlock = axlGetParam( strcat( "paramTextBlock:" text->textBlock ) )
-                width = textBlock->photoWidth
 
-                ; get list if paths
-                pathLists = axlText2Lines( text )
+;; ---------------------------------------------------------------------------
+;; Variants
+;; ---------------------------------------------------------------------------
 
-                foreach( pathList pathLists
-                    ; iterate though paths
-                    foreach( path pathList
-                        ; get path segments
-                        segments = axlPathGetPathSegs( path )
+; Variants.lst -> list( variants alternateParts )
+;   variants:       table variant -> list of placed refdes
+;   alternateParts: table variant -> table refdes -> table property -> value
+procedure( ibomReadVariants( file )
+    let( ( (state "findVariant") pattern trimPattern port line trimmed subStrings
+           currentVariant variants alternateParts parts properties refDes symbols keyValue )
+        pattern = pcreCompile( "[(\")]" )
+        trimPattern = pcreCompile( "^\\s+|\\s+$" )
 
-                        foreach( segment segments
-                            isFirst = ( lindex( segments segment ) == 1 )
+        port = infile( file )
+        unless( port
+            error( "exportJson: cannot read variant file '%s'\n" file )
+        )
 
-                            endPoint = segment->_endPoint
-                            endPoint = list( xCoord( endPoint ) yCoord( endPoint ) )
+        variants = makeTable( "variants" nil )
+        alternateParts = makeTable( "alternateParts" nil )
+        parts = makeTable( "parts" nil )
 
-                            unless( isFirst
-                                xStart = car( previousPoint )
-                                yStart = -cadr( previousPoint ) ; multiply by -1, s. ibom y convention
+        unwindProtect(
+            while( gets( line port )
+                ; trimmed line: independent of tabs/spaces and CRLF line endings
+                trimmed = pcreReplace( trimPattern line "" 0 )
 
-                                xEnd = car( endPoint )
-                                yEnd = -cadr( endPoint ) ; multiply by -1, s. ibom y convention
-
-                                ; dummy net name
-                                net = ""
-
-                                element = strcat(
-                                    "{\n\t\"net\": \"" net "\",\n"
-                                    "\t\"start\": [" sprintf( nil "%f" xStart ) ", " sprintf( nil "%f" yStart ) "],\n"
-                                    "\t\"end\": [" sprintf( nil "%f" xEnd ) ", " sprintf( nil "%f" yEnd ) "],\n"
-                                    "\t\"width\": " sprintf( nil "%f" width ) "\n"
-                                    "}"
-                                )
-
-                                if( boundp( 'copperTexts ) then
-                                    tconc( copperTexts element )
-                                else
-                                    copperTexts = tconc( nil element )
-                                )
-                            )
-
-                            previousPoint = endPoint
+                case( state
+                    ( "findVariant"
+                        subStrings = parseString( line "\"" )
+                        when( length( subStrings ) == 3
+                            currentVariant = cadr( subStrings )
+                            state = "awaitStartCondition"
                         )
                     )
-                )
-            )
-        )
-
-        ; return value
-        if( boundp( 'copperTexts) then
-            car( copperTexts )
-        else
-            nil
-        )
-    )
-)
-
-procedure( addNoNetCopper( layer )
-    let( ( ( tracks 'unbound ) lines line segments segment elem )
-        axlClearSelSet()
-        axlVisibleDesign( nil )
-        axlVisibleLayer( layer t )
-        axlSetFindFilter(?enabled '("noall" "lines") ?onButtons '("lines"))
-        axlAddSelectAll()
-        lines = axlGetSelSet()
-
-        foreach( line lines
-            when( line->layer == layer
-                segments = line->segments
-
-                foreach( segment segments
-                    elem = parseSegment( segment segment->width t "" )
-                    if( boundp( 'tracks ) then
-                        tconc( tracks elem )
-                    else
-                        tracks = tconc( nil elem )
-                    )
-                )
-            )
-        )
-
-        axlClearSelSet()
-        axlSetFindFilter(?enabled '("noall" "alltypes") ?onButtons '("noall" "alltypes"))
-
-        if( boundp( 'tracks) then
-            tracks
-        else
-            nil
-        )
-    )
-)
-
-procedure( addThieving( layer )
-    let( ( (thieving 'unbound) dsn groups members pads svgpath elem )
-        dsn = axlDBGetDesign()
-        groups = dsn->groups
-
-        foreach( group groups
-            when( group->type == "THIEVING_GROUP"
-                members = group->groupMembers
-
-                foreach( member members
-                    pads = member->pads
-
-                    foreach( pad pads
-                        when( pad->figure && pad->layer == layer
-                            svgpath = figureToSvgPath( pad->figure 0.0 0.0 0.0)
-
-                            ; render thieving as a zone
-                            elem = strcat(
-                                "{\n"
-                                "\t\"svgpath\": \"" svgpath "\",\n"
-                                "\t\"fillrule\": \"evenodd\",\n"
-                                "\t\"net\": \"\"\n"
-                                "}"
-                            )
-
-                            if( boundp( 'thieving ) then
-                                tconc( thieving elem )
-                            else
-                                thieving = tconc( nil elem )
-                            )
+                    ( "awaitStartCondition"
+                        when( trimmed == "(base"
+                            symbols = nil
+                            state = "appendSymbols"
                         )
                     )
-                    ; extents = pad->bBox
-                )
-            )
-        )
-        if( boundp( 'thieving) then
-            thieving
-        else
-            nil
-        )
-    )
-)
-
-procedure( addVia( via layer renderViaHole )
-    let( ( xy extents startEnd element )
-        xy = via->xy
-
-        padstack = axlLoadPadstack( via->name )
-        drillSize = padstack->drillDiameter
-
-        pad = axlDBGetPad( via layer "REGULAR" )
-        extents = pad->bBox
-
-        ; calculate the pad diameter
-        width = abs( xCoord( cadr( extents ) ) - xCoord( car( extents ) ) )
-
-        startEnd = strcat( "[" sprintf( nil "%f" xCoord( xy ) ) ", " sprintf( nil "%f" -yCoord( xy ) ) "]" )
-
-        element = strcat(
-            "{\n"
-            "\t\"net\": \"" via->net->name "\",\n"
-            "\t\"start\": " startEnd ",\n"
-            "\t\"end\": " startEnd ",\n"
-            "\t\"width\": " sprintf( nil "%f" width )
-        )
-
-        if( renderViaHole then
-            element = strcat(
-                element
-                ",\n\t\"drillsize\": " sprintf( nil "%f" drillSize ) "\n"
-                "}"
-            )
-        else
-            element = strcat(
-                element "\n"
-            "}"
-            )
-        )
-    )
-)
-
-procedure( lineToSvgPath( isFirst points )
-    let( ( ( path 'unbound ) firstCommand segment )
-
-        ; is it the first element in the svgpath
-        if( isFirst then
-            firstCommand = "M "
-        else
-            firstCommand = "L "
-        )
-
-        foreach( point points
-            segment = buildString(
-                list(
-                    sprintf( nil "%f" xCoord( point ) )
-                    sprintf( nil "%f" yCoord( point ) )
-                )
-                " "
-            )
-
-            if( boundp( 'path ) then
-                tconc( path segment )
-            else
-                path = tconc( nil segment )
-            )
-        )
-        ; return svgpath
-        path = strcat( firstCommand buildString( car( path ) "L " ) )
-    )
-)
-
-procedure( arcToSvgPath( isFirst xy startEnd isClockwise @optional ( radius nil ) ( isCircle nil ) )
-    let( ( start end xArcCenter yArcCenter dx dy startAngle endAngle path sweepFlag dAngle largeArcFlag )
-        start = car( startEnd )
-        end = cadr( startEnd )
-
-        xArcCenter = xCoord( xy )
-        yArcCenter = yCoord( xy )
-
-        dx = xCoord( start ) - xArcCenter
-        ; reverse inverted y-axis for angle calculation
-        dy = ( yCoord( start ) - yArcCenter ) * - 1
-
-        ; if no radius was passed, calculate radius
-        unless( radius
-            radius = sqrt( expt( dx 2 ) + expt( dy 2 ) )
-        )
-
-        startAngle = axlRadToDeg( atan2( dy dx ) )
-
-        when( negativep( startAngle )
-            startAngle = startAngle + 360
-        )
-
-        dx = xCoord( end ) - xArcCenter
-        ; reverse inverted y-axis for angle calculation
-        dy = ( yCoord( end ) - yArcCenter ) * - 1
-
-        endAngle = axlRadToDeg( atan2( dy dx ) )
-
-        when( negativep( endAngle )
-            endAngle = endAngle + 360
-        )
-
-        ; is it the first element in the svgpath
-        if( isFirst then
-            path = buildString(
-                list(
-                    "M"
-                    sprintf( nil "%f" xCoord( start ) )
-                    sprintf( nil "%f" yCoord( start ) )
-                    "A"
-                )
-                " "
-            )
-        else
-            path = "A"
-        )
-
-        ; set the sweep-flag and the large-arg-flag
-        if( isClockwise then
-            sweepFlag = "1"
-
-            if( startAngle > endAngle then
-                dAngle = startAngle - endAngle
-            else
-                dAngle = startAngle + ( 360.0 - endAngle )
-            )
-        else
-            sweepFlag = "0"
-
-            if( startAngle > endAngle then
-                dAngle = endAngle + ( 360.0 - startAngle )
-            else
-                dAngle = endAngle - startAngle
-            )
-        )
-
-        if( dAngle > 180.0 then
-            ; make small arc
-            largeArcFlag = "1"
-        else
-            largeArcFlag = "0"
-        )
-
-        ; since start = end for circles
-        when( isCircle
-            end = list( ( xCoord( xy ) - radius ) yCoord( xy ) )
-        )
-
-        ; A rx ry x-axis-rotation large-arc-flag sweep-flag x y
-        path = buildString(
-            list(
-                path
-                sprintf( nil "%f" radius )
-                sprintf( nil "%f" radius )
-                sprintf( nil "%f" 0.0 )
-                largeArcFlag
-                sweepFlag
-                sprintf( nil "%f" xCoord( end ) )
-                sprintf( nil "%f" yCoord( end ) )
-            )
-            " "
-        )
-
-        ; for circles only
-        when( isCircle
-            end = start
-
-            path = buildString(
-                list(
-                    path
-                    "A"
-                    sprintf( nil "%f" radius )
-                    sprintf( nil "%f" radius )
-                    sprintf( nil "%f" 0.0 )
-                    largeArcFlag
-                    sweepFlag
-                    sprintf( nil "%f" xCoord( end ) )
-                    sprintf( nil "%f" yCoord( end ) )
-                )
-                " "
-            )
-        )
-        path
-    )
-)
-
-procedure( ttfVerticesToSvgPath( vertices )
-    let( ( ( svgPath 'unbound ) xy radius isFirtst path )
-        foreach( vertice vertices
-            xy = car( vertice )
-
-            xy = list( xCoord( xy ) -yCoord( xy ) )
-            radius = cadr( vertice )
-
-            ; when( radius != 0.0
-                ; print( radius )
-            ; )
-
-            isFirst = ( lindex( vertices vertice ) == 1 )
-            path = lineToSvgPath( isFirst list( xy ) )
-
-            if( boundp( 'svgPath ) then
-                tconc( svgPath path )
-            else
-                svgPath = tconc( nil path )
-            )
-        )
-
-        ; close svg path
-        tconc( svgPath "Z" )
-    )
-)
-
-procedure( textToSvgPath( object @optional ( type t ) )
-    let( ( ( ttf nil ) ( svgPath 'unbound )
-            textBlock thickness pathLists segments isFirst endPoint path text polys poly vertices vertice )
-
-        ; add support for true type text
-        if( object->textBlock then
-            ; get text parameters
-            textBlock = axlGetParam( strcat( "paramTextBlock:" object->textBlock ) )
-            thickness = textBlock->photoWidth
-        else
-            ttf = t
-        )
-
-        case( type
-            (
-                "refdes"
-                type = ",\n\t\"ref\": 1\n"
-            )
-            (
-                "value"
-                type = ",\n\t\"val\": 1\n"
-            )
-            (
-                t
-                type = "\n"
-            )
-        )
-
-        ; add support for true type text
-
-        if( not( ttf ) then
-            ; get list if paths
-            pathLists = axlText2Lines( object )
-
-            foreach( pathList pathLists
-                ; iterate though paths
-                foreach( path pathList
-                    ; get path segments
-                    segments = axlPathGetPathSegs( path )
-
-                    foreach( segment segments
-                        isFirst = ( lindex( segments segment ) == 1 )
-
-                        endPoint = segment->_endPoint
-                        endPoint = list( xCoord( endPoint ) -yCoord( endPoint ) )
-
-                        ; vertice is a list: #1 element is the point, #2 is unimportant to us
-                        path = lineToSvgPath( isFirst list( endPoint ) )
-
-                        if( boundp( 'svgPath ) then
-                            tconc( svgPath path )
+                    ( "appendSymbols"
+                        if( trimmed == ")" then
+                            state = "awaitEndCondition"
                         else
-                            svgPath = tconc( nil path )
+                            symbols = append( symbols parseString( line ) )
                         )
                     )
-                )
-            )
-        else
-            ; handle true type text
-            ; convert text to a list of polygons
-            polys = axlPolyFromDB( object )
-
-            foreach( poly polys
-                vertices = poly->vertices
-
-                ; make outline
-                foreach( vertice vertices
-                    xy = car( vertice )
-
-                    xy = list( xCoord( xy ) -yCoord( xy ) )
-                    radius = cadr( vertice )
-
-                    ; when( radius != 0.0
-                        ; print( radius )
-                    ; )
-
-                    isFirst = ( lindex( vertices vertice ) == 1 )
-                    path = lineToSvgPath( isFirst list( xy ) )
-
-                    if( boundp( 'svgPath ) then
-                        tconc( svgPath path )
-                    else
-                        svgPath = tconc( nil path )
-                    )
-                )
-
-                ; close path for each polygon
-                path = "Z"
-
-                if( boundp( 'svgPath ) then
-                    tconc( svgPath path )
-                else
-                    svgPath = tconc( nil path )
-                )
-
-                ; handle holes
-                holes = poly->holes
-
-                foreach( hole holes
-                    vertices = hole->vertices
-
-                    foreach( vertice vertices
-                        xy = car( vertice )
-
-                        xy = list( xCoord( xy ) -yCoord( xy ) )
-                        radius = cadr( vertice )
-
-                        ; when( radius != 0.0
-                            ; print( radius )
-                        ; )
-
-                        isFirst = ( lindex( vertices vertice ) == 1 )
-                        path = lineToSvgPath( isFirst list( xy ) )
-
-                        if( boundp( 'svgPath ) then
-                            tconc( svgPath path )
+                    ( "awaitEndCondition"
+                        if( trimmed == ")" then
+                            symbols = remove( ")" symbols )
+                            variants[currentVariant] = mapcar( lambda( ( s ) pcreReplace( pattern s "" 0 ) ) symbols )
+                            alternateParts[currentVariant] = parts
+                            parts = makeTable( "parts" nil )
+                            state = "findVariant"
                         else
-                            svgPath = tconc( nil path )
+                            ; variant specific part information: (REFDES KEY="value" ...)
+                            subStrings = parseString( line )
+                            when( length( subStrings ) > 1
+                                refDes = pcreReplace( pattern car( subStrings ) "" 0 )
+                                properties = makeTable( "properties" nil )
+                                foreach( subString subStrings
+                                    keyValue = parseString( subString "=" )
+                                    when( length( keyValue ) == 2
+                                        properties[car( keyValue )] = pcreReplace( pattern cadr( keyValue ) "" 0 )
+                                    )
+                                )
+                                parts[refDes] = properties
+                                symbols = append( symbols list( car( subStrings ) ) )
+                            )
                         )
                     )
-
-                    ; close path for each polygon
-                    path = "Z"
-
-                    if( boundp( 'svgPath ) then
-                        tconc( svgPath path )
-                    else
-                        svgPath = tconc( nil path )
-                    )
                 )
             )
+            close( port )
         )
-
-        svgPath = buildString( car( svgPath ) " " )
-        
-        if( ttf then
-            text = strcat(
-                    "{"
-                    "\t\"svgpath\": \"" svgPath "\",\n"
-                    "\t\"fillrule\": \"evenodd\""
-                    type
-                    "}"
-                )
-        else
-            text = strcat(
-                "{"
-                "\t\"svgpath\": \"" svgPath "\",\n"
-                "\t\"thickness\": " sprintf( nil "%f" thickness )
-                type
-                "}"
-            )
-        )
+        list( variants alternateParts )
     )
 )
 
-procedure( createSvgPath( segments )
-    let( (  ( paths 'unbound )
-            isFirst arcCenter xArcCenter yArcCenter
-            radius isClockwise isCircle startEnd start end path svgpath )
 
-        foreach( segment segments
-            case( segment->objType
-                (
-                    "arc"
-                    isFirst = ( lindex( segments segment ) == 1 )
+;; ---------------------------------------------------------------------------
+;; File output
+;; ---------------------------------------------------------------------------
 
-                    arcCenter = segment->xy
-                    xArcCenter = xCoord( arcCenter )
-                    yArcCenter = -yCoord( arcCenter )
-                    arcCenter = list( xArcCenter yArcCenter )
-
-                    radius = segment->radius
-
-                    isClockwise = segment->isClockwise
-                    isCircle = segment->isCircle
-
-                    startEnd = segment->startEnd
-
-                    start = car( startEnd )
-                    start = list( xCoord( start ) -yCoord( start ) )
-
-                    end = cadr( startEnd )
-                    end = list( xCoord( end ) -yCoord( end ) )
-
-                    startEnd = list( start end )
-
-                    ; create svgpath
-                    path = arcToSvgPath( isFirst arcCenter startEnd isClockwise radius isCircle )
-
-                    ; append to list
-                    if( boundp( 'paths ) then
-                        tconc( paths path )
-                    else
-                        paths = tconc( nil path )
-                    )
-                )
-                (
-                    "line"
-                    isFirst = ( lindex( segments segment ) == 1 )
-
-                    startEnd = segment->startEnd
-
-                    start = car( startEnd )
-                    start = list( xCoord( start ) -yCoord( start ) )
-
-                    end = cadr( startEnd )
-                    end = list( xCoord( end ) -yCoord( end ) )
-
-                    startEnd = list( start end )
-
-                    ; create svgpath
-                    path = lineToSvgPath( isFirst startEnd )
-
-                    ; append to list
-                    if( boundp( 'paths ) then
-                        tconc( paths path )
-                    else
-                        paths = tconc( nil path )
-                    )
-                )
-                (
-                    t
-                    printf( "unknown type ... ")
-                )
-
-            )
-        )
-
-        ; combine and all subpaths and close path ( add Z )
-        svgpath = strcat( buildString( car( paths ) " " ) " Z" )
-    )
-)
-
-procedure( createZone( zone )
-    let( (  ( svgpath 'unbound )
-            net segments path voids )
-
-        net = zone->net->name
-        segments = zone->segments
-
-        ; draw the copper
-        path = createSvgPath( segments )
-
-        if( boundp( 'svgpath ) then
-            tconc( svgpath path )
-        else
-            svgpath = tconc( nil path )
-        )
-
-        ; draw the voids
-        voids = zone->voids
-
-        foreach( void voids
-            segments = void->segments
-            path = createSvgPath( segments )
-
-            ; void can only exist, if a path already exists
-            tconc( svgpath path )
-        )
-
-        zone = strcat(
-            "{\n"
-            "\t\"svgpath\": \"" buildString( car( svgpath ) " " ) "\",\n"
-            "\t\"fillrule\": \"evenodd\",\n"
-            "\t\"net\": \"" net "\"\n"
-            "}"
-        )
-    )
-)
-
-procedure( createPolygon( polygon )
-    let( (  ( svgpath 'unbound )
-            segments width path voids filled )
-
-        ; default is unfilled
-        filled = 0
-
-        ; if polygon is filled ...
-        when( polygon->fill
-            filled = 1
-        )
-
-        segments = polygon->segments
-
-        width = car(segments)->width
-
-        ; draw the copper
-        path = createSvgPath( segments )
-
-        if( boundp( 'svgpath ) then
-            tconc( svgpath path )
-        else
-            svgpath = tconc( nil path )
-        )
-
-        ; ; draw the voids
-        voids = polygon->voids
-
-        foreach( void voids
-            segments = void->segments
-            path = createSvgPath( segments )
-
-            ; void can only exist, if a path already exists
-            tconc( svgpath path )
-        )
-
-        polygon = strcat(
-            "{\n"
-            "\t\"type\": \"polygon\",\n"
-            "\t\"filled\": " sprintf(nil "%d" filled ) ",\n"
-            "\t\"width\": " sprintf(nil "%f" width ) ",\n"
-            "\t\"svgpath\": \"" buildString( car( svgpath ) " " ) "\"\n"
-            "}"
-        )
-    )
-)
-
-; {
-;     "type": "polygon",
-;     // Optional, defaults to 1
-;     "filled": 1,
-;     // Line width (only has effect for non-filled shapes)
-;     "width": width
-;     // SVG path of the polygon given as 'd' attribute of svg spec.
-;     // If this parameter is specified everything below it is ignored.
-;     "svgpath": svgpath,
-;     "pos": [x, y],
-;     "angle": angle,
-;     "polygons": [
-;       // Polygons are described as set of outlines.
-;       [
-;         [point1x, point1y], [point2x, point2y], ...
-;       ],
-;       ...
-;     ]
-;   }
-
-procedure( addBoardGeometry( pcbLinewidth margin )
-    let( ( ( edges 'unbound ) dsn outline outlines ( segments nil ) extents xStart yStart xEnd yEnd bBox element cutouts boardGeometry )
-
-        ; add board outline
-
-        ; for newer .brd files
-        dsn = axlDBGetDesign()
-        outline = dsn->designOutline
-        segments = outline->segments
-
-        ; for older .brd files
-        axlVisibleDesign( nil )
-        axlVisibleLayer( "Board Geometry/Outline" t )
-        axlClearSelSet()
-        axlSetFindFilter(?enabled list( "lines" "shapes" ) ?onButtons list( "lines" "shapes" ) )
-        axlAddSelectAll()
-
-        outlines = axlGetSelSet()
-
-        when( outlines
-            foreach( outline outlines
-                segments = nconc( segments outline->segments )
-            )
-        )
-
-        axlClearSelSet()
-
-        ; abort json generation
-        unless( segments
-            error( "No board geometry found ..." )
-        )
-
-        extents =  axlDBGetExtents( segments nil )
-
-        xStart = caar( extents ) - caar( margin )
-        yStart = -cadar( extents ) - cadar( margin ) ;multiply by -1, s. ibom y convention
-
-        xEnd = caadr( extents ) + caadr( margin )
-        yEnd = -cadadr( extents ) + cadadr( margin ) ; multiply by -1, s. ibom y convention
-
-        bBox = strcat(
-            "{\n"
-            "\t\"minx\": " sprintf(nil "%f" xStart ) ",\n"
-            "\t\"miny\": " sprintf( nil "%f" yStart ) ",\n"
-            "\t\"maxx\": " sprintf(nil "%f" xEnd ) ",\n"
-            "\t\"maxy\": " sprintf( nil "%f" yEnd ) "\n"
-            "}"
-        )
-
-        foreach( segment segments
-            ; parse segment
-            if( pcbLinewidth then
-                element = parseSegment( segment pcbLinewidth )
-            else
-                element = parseSegment( segment segment->width )
-            )
-
-            if( boundp( 'edges ) then
-                tconc( edges element )
-            else
-                edges = tconc( nil element )
-            )
-        )
-
-        ; add cutouts to edges list
-        cutouts = axlDBGetShapes( "BOARD GEOMETRY/CUTOUT" )
-
-        when( cutouts
-            foreach( cutout cutouts
-                segments = cutout->segments
-
-                foreach( segment segments
-                    ; parse segment
-                    if( pcbLinewidth then
-                        element = parseSegment( segment pcbLinewidth )
-                    else
-                        element = parseSegment( segment segment->width )
-                    )
-
-                    if( boundp( 'edges ) then
-                        tconc( edges element )
-                    else
-                        edges = tconc( nil element )
-                    )
-                )
-            )
-        )
-
-        ; build string
-        edges = buildString( car( edges ) ",\n" )
-
-        boardGeometry = strcat(
-            "\"edges_bbox\": \n"
-            addIndent( bBox ) ",\n"
-            "\"edges\": [\n"
-            addIndent( edges ) "\n"
-            "]"
-        )
-    )
-)
-
-; rotate a vector around 0:0
-procedure( rotateVector( point angle )
-    let( ( angleRad x y xy )
-        angleRad = axlDegToRad( angle )
-        x = car( point ) * cos( angleRad ) - cadr( point ) * sin( angleRad )
-        y = car( point ) * sin( angleRad ) + cadr( point ) * cos( angleRad )
-        ; return xy
-        xy = list( x y )
-    )
-)
-
-; rotation is the rotation of the symbol, it gets negated in the function
-procedure( getBboxSize( segments xOffset yOffset rotation )
-    let( (  ( xDim 'unbound )
-            ( yDim 'unbound )
-            points radius xy x y xMin xMax yMin yMax xSize ySize )
-
-        foreach( segment segments
-            radius = segment->radius
-
-            if( radius then
-                points = segment->bBox
-            else
-                points = segment->startEnd
-            )
-
-            foreach( point points
-                ; transform each point of the segment
-                x = car( point ) - xOffset
-                y = cadr( point ) * -1 - yOffset
-
-                ; because of the negative y-axis it needs to be turned with rotation to make it undone
-                xy = rotateVector( list( x y ) rotation )
-
-                if( boundp( 'xDim ) then
-                    tconc( xDim car( xy ) )
-                else
-                    xDim = tconc( nil car( xy ) )
-                )
-
-                if( boundp( 'yDim ) then
-                    tconc( yDim cadr( xy ) )
-                else
-                    yDim = tconc( nil cadr( xy ) )
-                )
-            )
-        )
-
-        xDim = car( xDim )
-        yDim = car( yDim )
-
-        ; calculate min and max values for the x-dimension
-        xMin = car( sort( copy( xDim ) 'lessp ) )
-        xMax = car( sort( copy( xDim ) 'greaterp ) )
-
-        ; calculate min and max values for the y-dimension
-        yMin = car( sort( copy( yDim ) 'lessp ) )
-        yMax = car( sort( copy( yDim ) 'greaterp ) )
-
-        xSize = xMax - xMin
-        ySize = yMax - yMin
-
-        dxCenter = xMin + xSize / 2
-        ; yMax is the lowest point ... since y-axis is inverted
-        dyCenter = yMax - ySize / 2
-
-        sizeCenter = list( list( xSize ySize ) list( dxCenter dyCenter ) )
-    )
-)
-
-procedure( figureToSvgPath( figure xOffset yOffset rotation )
-    let( (  ( paths 'unbound ) segments endPoint x y xArcCenter yArcCenter
-        isClockwise loopIteration prevSegment prevEndpoint
-        xPrevEndpoint yPrevEndpoint startPoint path svgpath )
-
-        ; convert path to segments
-        segments = axlPathGetPathSegs( car( figure ) )
-
-        foreach( segment segments
-
-            endPoint = segment->_endPoint
-            x = xCoord( endPoint ) - xOffset
-            y = yCoord( endPoint ) * - 1 - yOffset
-
-            endPoint = rotateVector( list( x y ) rotation )
-
-            if( segment->_arcCenter then
-                ; ARC
-                arcCenter = segment->_arcCenter
-                xArcCenter = xCoord( arcCenter ) - xOffset
-                yArcCenter = yCoord( arcCenter ) * -1 - yOffset
-                ; perform vector rotation
-                arcCenter = rotateVector( list( xArcCenter yArcCenter ) rotation )
-
-                isClockwise = segment->_arcClockwise
-
-                ; check, if segment is first
-                loopIteration = lindex( segments segment )
-                isFirst = ( loopIteration == 1 )
-
-                if( isFirst then
-                    prevSegment = nthelem( length( segments ) segments )
-                else
-                    prevSegment = nthelem( sub1( loopIteration ) segments )
-                )
-
-                prevEndpoint = prevSegment->_endPoint
-                xPrevEndpoint = xCoord( prevEndpoint ) - xOffset
-                yPrevEndpoint = yCoord( prevEndpoint ) * -1 - yOffset
-
-                ; because the y-axis is inverted, the vector needs to be rotated in direction of the rotation to make rotation undone
-                startPoint = rotateVector( list( xPrevEndpoint yPrevEndpoint ) rotation )
-
-                ; is circle?
-                if( startPoint == endPoint then
-                    isCircle = t
-                else
-                    isCircle = nil
-                )
-
-                ;arcToSvgPath( isFirst xy startEnd isClockwise @optional ( radius nil ) ( isCircle nil ) )
-                path = arcToSvgPath( isFirst arcCenter list( startPoint endPoint ) isClockwise nil isCircle )
-
-                ; append to list
-                if( boundp( 'paths ) then
-                    tconc( paths path )
-                else
-                    paths = tconc( nil path )
-                )
-            else
-                ; LINE
-                isFirst = ( lindex( segments segment ) == 1 )
-                path = lineToSvgPath( isFirst list( endPoint ) )
-
-                if( boundp( 'paths ) then
-                    tconc( paths path )
-                else
-                    paths = tconc( nil path )
-                )
-            )
-        )
-        svgpath = strcat( buildString( car( paths ) " " ) " Z" )
-    )
-)
-
-procedure( addPad( pin )
-    let( (  ( padLayers 'unbound )
-            ( drill 'unbound )
-            ( pads 'unbound )
-            xy xPos yPos pos net angle pinOnes pinNumber
-            type padstack startEnd layers pad
-            drillShape drillSize bBox xSize ySize size shape svgpath innerDiameter outerDiameter startInner startOuter )
-
-        ; get position
-        xy = pin->xy
-        xPos = car( xy )
-        yPos = -cadr( xy )
-
-        pos = strcat(
-            "[ "
-            sprintf( nil "%f" xPos )
-            ", "
-            sprintf( nil "%f" yPos )
-            "]"
-        )
-
-        ; get net
-        net = pin->net->name
-
-        ;add netname, if present
-        if( ( net != "" ) && ( net != nil ) then
-            net = strcat( "\"" net "\"" )
-        else
-            net = "\"\""
-        )
-
-        ; get pin angle
-        angle = sprintf( nil "%f" pin->rotation )
-
-        ; default smd, overwritten later, if needed
-        type = "\"smd\""
-
-        ; mark pin 1
-        pinOnes = list( "1" "A" "A1" )
-        pinNumber = pin->number
-
-        if( member( pinNumber pinOnes ) then
-            isPinOne = t
-        else
-            isPinOne = nil
-        )
-
-        ; get padstack
-        padstack = axlLoadPadstack( pin->name )
-        startEnd = unique( padstack->startEnd )
-
-        when( member( "ETCH/TOP" startEnd )
-            padLayers = tconc( nil "ETCH/TOP" )
-        )
-
-        when( member( "ETCH/BOTTOM" startEnd )
-            if( boundp( 'padLayers ) then
-                tconc( padLayers "ETCH/BOTTOM" )
-            else
-                padLayers = tconc( nil "ETCH/BOTTOM" )
-            )
-        )
-
-        ; check, if etch is defined
-        if( boundp( 'padLayers ) then
-            padLayers = car( padLayers )
-        else
-            ; let pad be defined on top, but size is set to zero later ( mechanical hole )
-            padLayers = list( "ETCH/TOP" )
-        )
-
-        ; draw independent pad each layer, only append drilling to first pad
-        foreach( padLayer padLayers
-            ; if pin is through all, define holes
-            if( pin->isThrough && ( lindex( padLayers padLayer ) == 1 ) then
-                type = "\"th\""
-
-                if( padstack->usage == "Slot" then
-                    drillShape = "oblong"
-                    drillSize = strcat(
-                        "[ "
-                        sprintf( nil "%f" padstack->drillSizeWidth )
-                        ", "
-                        sprintf( nil "%f" padstack->drillSizeHeight )
-                        "]"
-                    )
-                else
-                    drillShape = "circle"
-                    drillSize = strcat(
-                        "[ "
-                        sprintf( nil "%f" padstack->drillDiameter )
-                        ", "
-                        sprintf( nil "%f" 0.0 )
-                        "]"
-                    )
-                )
-
-                drill = strcat(
-                    "\"drillshape\": \"" drillShape "\",\n"
-                    "\"drillsize\": " drillSize ",\n"
-                    "\"offset\": [" sprintf( nil "%f" car( padstack->drillOffset ) ) ", " sprintf( nil "%f" cadr( padstack->drillOffset ) ) "]"
-                )
-            else
-                type = "\"smd\""
-            )
-
-            if( pin->isMirrored == nil then
-                if( padLayer == "ETCH/TOP" then
-                    layers = "[\"F\"]"
-                    pad = axlDBGetPad( pin, "ETCH/TOP", "REGULAR" )
-                else
-                    layers = "[\"B\"]"
-                    pad = axlDBGetPad( pin, "ETCH/BOTTOM", "REGULAR" )
-                )
-            else
-                if( padLayer == "ETCH/TOP" then
-                    layers = "[\"B\"]"
-                    pad = axlDBGetPad( pin, "ETCH/BOTTOM", "REGULAR" )
-                else
-                    layers = "[\"F\"]"
-                    pad = axlDBGetPad( pin, "ETCH/TOP", "REGULAR" )
-                )
-            )
-
-            ; get pad size
-            bBox = pad->bBox
-            xSize = caadr( bBox ) - caar( bBox )
-            ySize = cadadr( bBox ) - cadar( bBox )
-
-            size = strcat(
-                "[ "
-                sprintf( nil "%f" xSize )
-                ", "
-                sprintf( nil "%f" ySize )
-                "]"
-            )
-
-            case( pad->figureName
-                (
-                    "CIRCLE"
-                    shape = "\"circle\""
-                    svgpath = nil
-                )
-                (
-                    "OCTAGON"
-                    shape = "\"custom\""
-
-                    when( pad->figure
-                        svgpath = strcat(
-                            "\"svgpath\": \""
-                            figureToSvgPath( pad->figure xPos yPos pin->rotation )
-                            "\""
-                        )
-                    )
-                )
-                (
-                    "SQUARE"
-                    shape = "\"custom\""
-
-                    when( pad->figure
-                        svgpath = strcat(
-                            "\"svgpath\": \""
-                            figureToSvgPath( pad->figure xPos yPos pin->rotation )
-                            "\""
-                        )
-                    )
-                )
-                (
-                    "RECTANGLE"
-                    shape = "\"custom\""
-
-                    when( pad->figure
-                        svgpath = strcat(
-                            "\"svgpath\": \""
-                            figureToSvgPath( pad->figure xPos yPos pin->rotation )
-                            "\""
-                        )
-                    )
-                )
-                (
-                    "OBLONG_X"
-                    shape = "\"custom\""
-
-                    when( pad->figure
-                        svgpath = strcat(
-                            "\"svgpath\": \""
-                            figureToSvgPath( pad->figure xPos yPos pin->rotation )
-                            "\""
-                        )
-                    )
-                )
-                (
-                    "OBLONG_Y"
-                    shape = "\"custom\""
-
-                    when( pad->figure
-                        svgpath = strcat(
-                            "\"svgpath\": \""
-                            figureToSvgPath( pad->figure xPos yPos pin->rotation )
-                            "\""
-                        )
-                    )
-                )
-                (
-                    "SHAPE"
-                    shape = "\"custom\""
-
-                    when( pad->figure
-                        svgpath = strcat(
-                            "\"svgpath\": \""
-                            figureToSvgPath( pad->figure xPos yPos pin->rotation )
-                            "\""
-                        )
-                    )
-                )
-                (
-                    "FLASH"
-                    warn( "Flash pad is not supported ..." )
-
-                )
-                (
-                    "DONUT"
-                    shape = "\"custom\""
-                    innerDiameter = pad->inside
-                    outerDiameter = abs( xCoord( cadr( bBox ) ) - xCoord( car( bBox ) ) )
-
-                    ; calculate diameters
-                    startOuter = list( ( outerDiameter / 2 ) 0.0 )
-                    startInner = list( ( innerDiameter / 2 ) 0.0 )
-
-                    svgpath = strcat(
-                        "\"svgpath\": \""
-                        arcToSvgPath( t list( 0.0 0.0 ) list( startOuter startOuter ) t outerDiameter/2 t ) " "
-                        arcToSvgPath( t list( 0.0 0.0 ) list( startInner startInner ) nil innerDiameter/2 t )
-                        "\""
-                    )
-
-                )
-                (
-                    "ROUNDED_RECTANGLE"
-                    shape = "\"custom\""
-
-                    when( pad->figure
-                        svgpath = strcat(
-                            "\"svgpath\": \""
-                            figureToSvgPath( pad->figure xPos yPos pin->rotation )
-                            "\""
-                        )
-                    )
-                )
-                (
-                    "CHAMFERED_RECTANGLE"
-                    shape = "\"custom\""
-
-                    when( pad->figure
-                        svgpath = strcat(
-                            "\"svgpath\": \""
-                            figureToSvgPath( pad->figure xPos yPos pin->rotation )
-                            "\""
-                        )
-                    )
-                )
-                (
-                    "N_SIDED_POLY"
-                    shape = "\"custom\""
-
-                    when( pad->figure
-                        svgpath = strcat(
-                            "\"svgpath\": \""
-                            figureToSvgPath( pad->figure xPos yPos pin->rotation )
-                            "\""
-                        )
-                    )
-                )
-                (
-                    "NULL"
-                    ; pin is mechanical
-                    shape = "\"circle\""
-
-                    ; set size to zero
-                    size = strcat(
-                        "[ "
-                        sprintf( nil "%f" 0.0 )
-                        ", "
-                        sprintf( nil "%f" 0.0 )
-                        "]"
-                    )
-                )
-                (
-                    t
-                    error( "Unknown pad shape ..." )
-                )
-            )
-
-            ;build pad
-            pad = strcat(
-                "\"layers\": " layers ",\n"
-                "\"pos\": " pos ",\n"
-                "\"size\": " size ",\n"
-                "\"angle\": " angle ",\n"
-                "\"shape\": " shape ",\n"
-                "\"net\": " net ",\n"
-                "\"type\": " type
-            )
-
-            when( svgpath
-                pad = strcat( pad ",\n"
-                    svgpath
-                )
-            )
-
-            when( isPinOne
-                pad = strcat( pad ",\n"
-                    "\"pin1\": 1"
-                )
-            )
-
-            ; if present, add the drill information
-            when( boundp( 'drill )
-                ;build pad
-                pad = strcat( pad ",\n" drill )
-            )
-
-            pad = strcat( "{\n" addIndent( pad ) "\n}" )
-
-            ; add pad to pad list
-            if( boundp( 'pads ) then
-                tconc( pads pad )
-            else
-                pads = tconc( nil pad )
-            )
-
-            ; unbind drill for next iteration
-            drill = 'unbound
-        )
-        ; build pads string
-        pads = buildString( car( pads ) ",\n" )
-    )
-)
-
-procedure( addComponentTable( @optional ( variantSymbolList 'unbound ) ( alternateParts 'unbound ) )
-    let( ( pattern dsn symbols refDes layer value ( extraFields 'unbound ) userProperties propertyType extraField component ( components 'unbound ) )
-
-        pattern = pcreCompile( "[\\\"]" )
-        percent = pcreCompile( "%" )
-        dsn = axlDBGetDesign()
-
-        ; get symbols
-        symbols = dsn->symbols
-
-        foreach( symbol symbols
-            refDes = symbol->refdes
-            when( refDes
-
-                ; get symbol layer
-                if( symbol->isMirrored == nil then
-                    layer = "\"F\""
-                else
-                    layer = "\"B\""
-                )
-
-                ; handle alternate parts
-                if( boundp( 'alternateParts ) then
-                    if( alternateParts[refDes] != nil && alternateParts[refDes]["VALUE"] then
-                        value = alternateParts[refDes]["VALUE"]
-                    else
-                        value = cadr( assoc( 'VALUE, axlDBGetProperties( symbol->component->compdef ) ) )
-                    )
-                else
-                    value = cadr( assoc( 'VALUE, axlDBGetProperties( symbol->component->compdef ) ) )
-                )
-
-                unless( value
-                    value = "undefined"
-                )
-
-                ; escape " correctly"
-                value = pcreReplace( percent value "%%" 0 )
-                value = pcreReplace( pattern value "\\\\\"" 0 )
-
-                ;dnp
-                when( boundp( 'variantSymbolList )
-                    unless( member( symbol variantSymbolList)
-                        extraFields = tconc( nil "\"DNP\": \"1\"" )
-                    )
-                )
-
-                ; add extra fields
-                userProperties = axlDBGetProperties( symbol->component->compdef )
-
-                foreach( userProperty userProperties
-                    ; get data type
-                    propertyType = sprintf( nil "%L" type( cadr( userProperty ) ) )
-
-                    ; convert value to string
-                    case( propertyType
-                        (
-                            "fixnum"
-                            userPropertyValue = sprintf( nil "%d" cadr( userProperty ) )
-                        )
-                        (
-                            "flonum"
-                            userPropertyValue = sprintf( nil "%f" cadr( userProperty ) )
-                        )
-                        (
-                            "string"
-                            userPropertyValue = cadr( userProperty )
-                        )
-                        (
-                            t
-                            userPropertyValue = sprintf( nil "%L" cadr( userProperty ) )
-                        )
-                    )
-
-                    extraField = strcat( "\"" sprintf( nil "%L" car( userProperty) ) "\": \"" pcreReplace( pattern userPropertyValue "\\\\\"" 0 ) "\"" )
-
-                    ; escape fields correctly
-                    extraField = pcreReplace( percent extraField "%%" 0 )
-
-                    if( boundp( 'extraFields ) then
-                        tconc( extraFields extraField )
-                    else
-                        extraFields = tconc( nil extraField )
-                    )
-                )
-
-                ; make list
-                if( boundp( 'extraFields ) then
-                    extraFields = car( extraFields )
-                    extraFields = strcat( addIndent( buildString( extraFields ",\n" ) ) "\n" )
-                else
-                    extraFields = ""
-                )
-
-                component = strcat( "{\n"
-                    addIndent( strcat(
-                        "\"attr\": \"\",\n"
-                        "\"footprint\": \"" symbol->component->package "\",\n"
-                        "\"layer\": " layer ",\n"
-                        "\"ref\": \"" refDes "\",\n"
-                        "\"val\": \"" value "\",\n"
-                        "\"extra_fields\": {\n"
-                        extraFields
-                        "}"
-                        )
-                    ) "\n"
-                    "}"
-                )
-
-                ; append to field list
-                if( boundp( 'components ) then
-                    tconc( components component )
-                else
-                    components = tconc( nil component )
-                )
-
-                ; unbind variable
-                extraFields = 'unbound
-            )
-        )
-
-        ; COMPONENTS
-        if( boundp( 'components ) then
-            components = strcat(
-                "\"components\": [\n"
-                addIndent( buildString( car( components ) ",\n" ) ) "\n"
-                "]"
-            )
-        else
-            components = "\"components\": []"
-        )
-    )
-)
-
-procedure( addFootprint( symbol )
-    let( (  ( sizeCenterTop 'unbound )
-            ( sizeCenterBottom 'unbound )
-            ( sizeTop list( 0.0 0.0 ) )
-            ( centerTop list( 0.0 0.0 ) )
-            ( sizeBottom list( 0.0 0.0 ) )
-            ( centerBottom list( 0.0 0.0 ) )
-            ( size 'unbound )
-            ( pads 'unbound )
-            ( sizeCenter 'unbound )
-            ( bBox list( '(0.0 0.0) '(0.0 0.0) ) )
-            xy x y xPos yPos angle bBox xSize ySize footprint )
-
-        ; get reference designator
-        refdes = symbol->refdes
-
-        ; get symbol layer
-        if( symbol->isMirrored == nil then
-            layer = "\"layer\": \"F\""
-        else
-            layer = "\"layer\": \"B\""
-        )
-
-        ; get symbol origin and rotation angle
-        xy = symbol->xy
-        angle = symbol->rotation
-
-        ; get children of symbol
-        children = symbol->children
-
-        ; loop through children
-        foreach( child children
-            when( child->layer == "PACKAGE GEOMETRY/PLACE_BOUND_TOP" && child->objType == "shape"
-                segments = child->segments
-                sizeCenterTop = getBboxSize( segments xCoord( xy ) -yCoord( xy ) angle )
-                sizeTop = car( sizeCenter )
-                centerTop = cadr( sizeCenter )
-            )
-
-            when( child->layer == "PACKAGE GEOMETRY/PLACE_BOUND_BOTTOM" && child->objType == "shape"
-                segments = child->segments
-                sizeCenterBottom = getBboxSize( segments xCoord( xy ) -yCoord( xy ) angle )
-                sizeBottom = car( sizeCenter )
-                centerBottom = cadr( sizeCenter )
-            )
-        )
-
-        ; if boundary is defined at both layer, combine both
-        if( boundp( 'sizeCenterTop ) && boundp( 'sizeCenterBottom ) then
-            ; check if there is a difference
-            dxCenter = xCoord( centerBottom ) - xCoord( centerTop )
-            dyCenter = yCoord( centerBottom ) - yCoord( centerTop )
-
-            dxLeft = ( xCoord( centerBottom ) - xCoord( sizeBottom ) / 2 ) - ( xCoord( centerTop ) - xCoord( sizeTop ) / 2 )
-            dxRight = ( xCoord( centerBottom ) + xCoord( sizeBottom ) / 2 ) - ( xCoord( centerTop ) + xCoord( sizeTop ) / 2 )
-            dyBottom = ( yCoord( centerBottom ) - yCoord( sizeBottom ) / 2 ) - ( yCoord( centerTop ) - yCoord( sizeTop ) / 2 )
-            dyTop = ( yCoord( centerBottom ) + yCoord( sizeBottom ) / 2 ) - ( yCoord( centerTop ) + yCoord( sizeTop ) / 2 )
-
-            ; initial values
-            xSize = xCoord( sizeTop )
-            ySize = yCoord( sizeTop )
-
-            xCenter = xCoord( centerTop )
-            yCenter = yCoord( centerTop )
-
-            unless( dxLeft > 0.0
-                xSize = xSize + dxLeft
-                xCenter = xCenter - dxLeft / 2
-            )
-
-            unless( dxRight > 0.0
-                xSize = xSize + dxRight
-                xCenter = xCenter + dxRight / 2
-            )
-
-            ; negative implies increasing y-size
-            unless( dyBottom > 0.0
-                ySize = ySize + dyBottom
-                yCenter = yCenter + dyBottom / 2
-            )
-
-            unless( dyTop > 0.0
-                ySize = ySize + dyTop
-                yCenter = yCenter - dyTop / 2
-            )
-
-            size = list( xSize ySize )
-            center = list( xCenter yCenter )
-            sizeCenter = list( size center )
-        else
-            when( boundp( 'sizeCenterTop )
-                size = sizeTop
-                center = centerTop
-                sizeCenter = list( size center )
-            )
-
-            when( boundp( 'sizeCenterBottom )
-                size = sizeBottom
-                center = centerBottom
-                sizeCenter = list( size center )
-            )
-        )
-
-        if( boundp( 'sizeCenter ) then
-            xSize = xCoord( size )
-            ySize = yCoord( size )
-
-            center = rotateVector( center -angle )
-
-            xCenter = xCoord( center )
-            yCenter = yCoord( center )
-        else
-            ; get extents of symbol, if boundary is not defined
-            bBox = axlDBGetExtents( symbol nil )
-            xSize = caadr( bBox ) - caar( bBox )
-            ySize = cadadr( bBox ) - cadar( bBox )
-
-            xCenter = 0.0
-            yCenter = 0.0
-        )
-
-        ; center bBox around 0:0
-        bBoxCenter = rotateVector( list( -xSize/2 -ySize/2 ) -angle )
-
-        ; shift x/y position ( center offset and rotated vector )
-        xPos = xCoord( xy ) + xCoord( bBoxCenter ) + xCenter
-        yPos = -yCoord( xy ) + yCoord( bBoxCenter ) + yCenter
-
-        xRelPos = 0.0
-        yRelPos = 0.0
-
-        general = strcat(
-            "\"ref\": \"" refdes "\",\n"
-            "\"center\": [" sprintf( nil "%f" xCoord( xy ) ) ", " sprintf( nil "%f" -yCoord( xy ) ) "],\n"
-            "\"bbox\": {\n"
-            "\t\"pos\": [" sprintf( nil "%f" xPos ) ", " sprintf( nil "%f" yPos ) "],\n"
-            "\t\"angle\": " sprintf( nil "%f" angle ) ",\n"
-            "\t\"relpos\": [" sprintf( nil "%f" xRelPos ) ", " sprintf( nil "%f" yRelPos ) "],\n"
-            "\t\"size\": [" sprintf( nil "%f" xSize ) ", " sprintf( nil "%f" ySize ) "]\n"
-            "}"
-        )
-
-        ; get pins
-        pins = symbol->pins
-
-        ; add each pin
-        foreach( pin pins
-            pad = addPad( pin )
-
-            if( boundp( 'pads ) then
-                tconc( pads pad )
-            else
-                pads = tconc( nil pad )
-            )
-        )
-
-        ; PAD DEFINITION
-        if( boundp( 'pads ) then
-            pads = strcat( "\"pads\": [\n"
-                addIndent( buildString( car( pads ) ",\n" ) ) "\n"
-                "]"
-            )
-        else
-            pads = "\"pads\": []"
-        )
-
-        ; DRAWINGS
-        drawings = "\"drawings\": []"
-
-        ; MERGE FOOTPRINT
-        footprint = strcat(
-            "{\n"
-            addIndent( buildString( list( general pads drawings layer) ",\n" ) ) "\n"
-            "}"
-        )
-    )
-)
-
-procedure( addSymbols( variantSymbolList textsAsSvgPaths excludeDNP fabricationLayerLinewidth silkscreenLayerLinewidth layerMapping )
-    let( (  ( silkscreenTop 'unbound )
-            ( silkscreenBottom 'unbound )
-            ( fabricationTop 'unbound )
-            ( fabricationBottom 'unbound )
-            ( footprints 'unbound )
-            ( nets 'unbound )
-            dsn symbols footprint excludeSymbol id sym value package field children segments element silkscreen fabrication drawings syms )
-
-        ; get design
-        dsn = axlDBGetDesign()
-
-        ; get symbols
-        symbols = dsn->symbols
-
-        ; loop through symbols
-        foreach( symbol symbols
-            ; fill bom
-            ; if, symbol has a refdes
-            ; make bom
-            when( symbol->refdes
-                ; adding all pads
-                footprint = addFootprint( symbol )
-
-                ; check if symbol is in variantS
-                if( boundp( 'variantSymbolList ) && excludeDNP then
-                    if( member( symbol variantSymbolList) then
-                        excludeSymbol = nil
-                    else
-                        excludeSymbol = t
-                    )
-                else
-                    excludeSymbol = nil
-                )
-
-                ; append to field list
-                if( boundp( 'footprints ) then
-                    tconc( footprints footprint )
-                else
-                    footprints = tconc( nil footprint )
-                )
-
-                ; loop through children of symbols
-                children = symbol->children
-
-                foreach( child children
-                    unless( excludeSymbol
-                        when( member( child->layer layerMapping->silkscreen->F->layers )
-                            case( child->objType
-                                (
-                                    "path"
-                                    segments = child->segments
-
-                                    ; loop though segments of each child
-                                    foreach( segment segments
-                                        if( silkscreenLayerLinewidth then
-                                            element = parseSegment( segment silkscreenLayerLinewidth )
-                                        else
-                                            element = parseSegment( segment segment->width )
-                                        )
-
-                                        if( boundp( 'silkscreenTop ) then
-                                            tconc( silkscreenTop element )
-                                        else
-                                            silkscreenTop = tconc( nil element )
-                                        )
-                                    )
-                                )
-                                (
-                                    "shape"
-                                    element = createPolygon( child )
-
-                                    if( boundp( 'silkscreenTop ) then
-                                        tconc( silkscreenTop element )
-                                    else
-                                        silkscreenTop = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    "text"
-                                    arg = t
-                                    when( child->layer == layerMapping->silkscreen->F->refdes
-                                        arg = "refdes"
-                                    )
-
-                                    when( child->layer == layerMapping->silkscreen->F->value
-                                        arg = "value"
-                                    )
-
-                                    if( textsAsSvgPaths then
-                                        element = textToSvgPath( child arg )
-                                    else
-                                        element = addText( child arg )
-                                    )
-
-                                    if( boundp( 'silkscreenTop ) then
-                                        tconc( silkscreenTop element )
-                                    else
-                                        silkscreenTop = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    "polygon"
-                                    element = createPolygon( child )
-
-                                    if( boundp( 'silkscreenTop ) then
-                                        tconc( silkscreenTop element )
-                                    else
-                                        silkscreenTop = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    t
-                                    print( "unknown type ...\n" )
-                                )
-                            )
-                        )
-
-                        when( member( child->layer layerMapping->silkscreen->B->layers )
-                            case( child->objType
-                                (
-                                    "path"
-                                    segments = child->segments
-
-                                    ; loop though segments of each child
-                                    foreach( segment segments
-                                        if( silkscreenLayerLinewidth then
-                                            element = parseSegment( segment silkscreenLayerLinewidth )
-                                        else
-                                            element = parseSegment( segment segment->width )
-                                        )
-
-                                        if( boundp( 'silkscreenBottom ) then
-                                            tconc( silkscreenBottom element )
-                                        else
-                                            silkscreenBottom = tconc( nil element )
-                                        )
-                                    )
-                                )
-                                (
-                                    "shape"
-                                    element = createPolygon( child )
-
-                                    if( boundp( 'silkscreenBottom ) then
-                                        tconc( silkscreenBottom element )
-                                    else
-                                        silkscreenBottom = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    "text"
-                                    arg = t
-                                    when( child->layer == layerMapping->silkscreen->B->refdes
-                                        arg = "refdes"
-                                    )
-
-                                    when( child->layer == layerMapping->silkscreen->B->value
-                                        arg = "value"
-                                    )
-
-                                    if( textsAsSvgPaths then
-                                        element = textToSvgPath( child arg )
-                                    else
-                                        element = addText( child arg )
-                                    )
-
-                                    if( boundp( 'silkscreenBottom ) then
-                                        tconc( silkscreenBottom element )
-                                    else
-                                        silkscreenBottom = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    "polygon"
-                                    element = createPolygon( child )
-
-                                    if( boundp( 'silkscreenBottom ) then
-                                        tconc( silkscreenBottom element )
-                                    else
-                                        silkscreenBottom = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    t
-                                    print( "unknown type ...\n" )
-                                )
-                            )
-                        )
-
-                        when( member( child->layer layerMapping->fabrication->F->layers )
-                            case( child->objType
-                                (
-                                    "path"
-                                    segments = child->segments
-
-                                    ; loop though segments of each child
-                                    foreach( segment segments
-                                        if( fabricationLayerLinewidth then
-                                            element = parseSegment( segment fabricationLayerLinewidth )
-                                        else
-                                            element = parseSegment( segment segment->width )
-                                        )
-
-                                        if( boundp( 'fabricationTop ) then
-                                            tconc( fabricationTop element )
-                                        else
-                                            fabricationTop = tconc( nil element )
-                                        )
-                                    )
-                                )
-                                (
-                                    "shape"
-                                    element = createPolygon( child )
-
-                                    if( boundp( 'fabricationTop ) then
-                                        tconc( fabricationTop element )
-                                    else
-                                        fabricationTop = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    "text"
-                                    arg = t
-                                    when( child->layer == layerMapping->fabrication->F->refdes
-                                        arg = "refdes"
-                                    )
-
-                                    when( child->layer == layerMapping->fabrication->F->value
-                                        arg = "value"
-                                    )
-
-                                    if( textsAsSvgPaths then
-                                        element = textToSvgPath( child arg )
-                                    else
-                                        element = addText( child arg )
-                                    )
-
-                                    if( boundp( 'fabricationTop ) then
-                                        tconc( fabricationTop element )
-                                    else
-                                        fabricationTop = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    "polygon"
-                                    element = createPolygon( child )
-
-                                    if( boundp( 'fabricationTop ) then
-                                        tconc( fabricationTop element )
-                                    else
-                                        fabricationTop = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    t
-                                    print( "unknown type ...\n" )
-                                )
-                            )
-                        )
-
-                        when( member( child->layer layerMapping->fabrication->B->layers )
-                            case( child->objType
-                                (
-                                    "path"
-                                    segments = child->segments
-
-                                    ; loop though segments of each child
-                                    foreach( segment segments
-                                        if( fabricationLayerLinewidth then
-                                            element = parseSegment( segment fabricationLayerLinewidth )
-                                        else
-                                            element = parseSegment( segment segment->width )
-                                        )
-
-                                        if( boundp( 'fabricationBottom ) then
-                                            tconc( fabricationBottom element )
-                                        else
-                                            fabricationBottom = tconc( nil element )
-                                        )
-                                    )
-                                )
-                                (
-                                    "shape"
-                                    element = createPolygon( child )
-
-                                    if( boundp( 'fabricationBottom ) then
-                                        tconc( fabricationBottom element )
-                                    else
-                                        fabricationBottom = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    "text"
-                                    arg = t
-                                    when( child->layer == layerMapping->fabrication->B->refdes
-                                        arg = "refdes"
-                                    )
-
-                                    when( child->layer == layerMapping->fabrication->B->value
-                                        arg = "value"
-                                    )
-
-                                    if( textsAsSvgPaths then
-                                        element = textToSvgPath( child arg )
-                                    else
-                                        element = addText( child arg )
-                                    )
-
-                                    if( boundp( 'fabricationBottom ) then
-                                        tconc( fabricationBottom element )
-                                    else
-                                        fabricationBottom = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    "polygon"
-                                    element = createPolygon( child )
-
-                                    if( boundp( 'fabricationBottom ) then
-                                        tconc( fabricationBottom element )
-                                    else
-                                        fabricationBottom = tconc( nil element )
-                                    )
-                                )
-                                (
-                                    t
-                                    print( "unknown type ...\n" )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-
-        ; add extra silkscreen layers (top)
-        foreach( extraLayer layerMapping->silkscreen->F->layers
-            axlVisibleDesign( nil )
-            axlVisibleLayer( extraLayer t )
-            axlClearSelSet()
-            axlSetFindFilter(?enabled list( "noall" "lines" "shapes" "text" ) ?onButtons list( "noall" "lines" "shapes" "text" ) )
-            axlAddSelectAll()
-            elems = axlGetSelSet()
-
-            foreach( elem elems
-                unless( elem->parent->refdes
-                    case( elem->objType
-                        (
-                            "path"
-                            segments = elem->segments
-
-                            ; loop though segments of each elem
-                            foreach( segment segments
-                                if( silkscreenLayerLinewidth then
-                                    element = parseSegment( segment silkscreenLayerLinewidth )
-                                else
-                                    element = parseSegment( segment segment->width )
-                                )
-
-                                if( boundp( 'silkscreenTop ) then
-                                    tconc( silkscreenTop element )
-                                else
-                                    silkscreenTop = tconc( nil element )
-                                )
-                            )
-                        )
-                        (
-                            "shape"
-                            element = createPolygon( elem )
-
-                            if( boundp( 'silkscreenTop ) then
-                                tconc( silkscreenTop element )
-                            else
-                                silkscreenTop = tconc( nil element )
-                            )
-                        )
-                        (
-                            "text"
-                            arg = t
-
-                            if( textsAsSvgPaths then
-                                element = textToSvgPath( elem arg )
-                            else
-                                element = addText( elem arg )
-                            )
-
-                            if( boundp( 'silkscreenTop ) then
-                                tconc( silkscreenTop element )
-                            else
-                                silkscreenTop = tconc( nil element )
-                            )
-                        )
-                        (
-                            t
-                        )
-                    )
-                )
-            )
-            axlClearSelSet()
-            axlSetFindFilter(?enabled list( "all" ) ?onButtons list( "all" ) )
-        )
-
-        ; add extra silkscreen layers (bottom)
-        foreach( extraLayer layerMapping->silkscreen->B->layers
-            axlVisibleDesign( nil )
-            axlVisibleLayer( extraLayer t )
-            axlClearSelSet()
-            axlSetFindFilter(?enabled list( "noall" "lines" "shapes" "text" ) ?onButtons list( "noall" "lines" "shapes" "text" ) )
-            axlAddSelectAll()
-            elems = axlGetSelSet()
-
-            foreach( elem elems
-                unless( elem->parent->refdes
-                    case( elem->objType
-                        (
-                            "path"
-                            segments = elem->segments
-
-                            ; loop though segments of each elem
-                            foreach( segment segments
-                                if( silkscreenLayerLinewidth then
-                                    element = parseSegment( segment silkscreenLayerLinewidth )
-                                else
-                                    element = parseSegment( segment segment->width )
-                                )
-
-                                if( boundp( 'silkscreenBottom ) then
-                                    tconc( silkscreenBottom element )
-                                else
-                                    silkscreenBottom = tconc( nil element )
-                                )
-                            )
-                        )
-                        (
-                            "shape"
-                            element = createPolygon( elem )
-
-                            if( boundp( 'silkscreenBottom ) then
-                                tconc( silkscreenBottom element )
-                            else
-                                silkscreenBottom = tconc( nil element )
-                            )
-                        )
-                        (
-                            "text"
-                            arg = t
-
-                            if( textsAsSvgPaths then
-                                element = textToSvgPath( elem arg )
-                            else
-                                element = addText( elem arg )
-                            )
-
-                            if( boundp( 'silkscreenBottom ) then
-                                tconc( silkscreenBottom element )
-                            else
-                                silkscreenBottom = tconc( nil element )
-                            )
-                        )
-                        (
-                            t
-                        )
-                    )
-                )
-            )
-            axlClearSelSet()
-            axlSetFindFilter(?enabled list( "all" ) ?onButtons list( "all" ) )
-        )
-
-        ; add extra fabrication layers (top)
-        foreach( extraLayer layerMapping->fabrication->F->layers
-            axlVisibleDesign( nil )
-            axlVisibleLayer( extraLayer t )
-            axlClearSelSet()
-            axlSetFindFilter(?enabled list( "noall" "lines" "shapes" "text" ) ?onButtons list( "noall" "lines" "shapes" "text" ) )
-            axlAddSelectAll()
-            elems = axlGetSelSet()
-
-            foreach( elem elems
-
-                unless( elem->parent->refdes
-                    case( elem->objType
-                        (
-                            "path"
-                            segments = elem->segments
-
-                            ; loop though segments of each elem
-                            foreach( segment segments
-                                if( fabricationLayerLinewidth then
-                                    element = parseSegment( segment fabricationLayerLinewidth )
-                                else
-                                    element = parseSegment( segment segment->width )
-                                )
-
-                                if( boundp( 'fabricationTop ) then
-                                    tconc( fabricationTop element )
-                                else
-                                    fabricationTop = tconc( nil element )
-                                )
-                            )
-                        )
-                        (
-                            "shape"
-                            element = createPolygon( elem )
-
-                            if( boundp( 'fabricationTop ) then
-                                tconc( fabricationTop element )
-                            else
-                                fabricationTop = tconc( nil element )
-                            )
-                        )
-                        (
-                            "text"
-                            arg = t
-
-                            if( textsAsSvgPaths then
-                                element = textToSvgPath( elem arg )
-                            else
-                                element = addText( elem arg )
-                            )
-
-                            if( boundp( 'fabricationTop ) then
-                                tconc( fabricationTop element )
-                            else
-                                fabricationTop = tconc( nil element )
-                            )
-                        )
-                        (
-                            t
-                        )
-                    )
-                )
-            )
-            axlClearSelSet()
-            axlSetFindFilter(?enabled list( "all" ) ?onButtons list( "all" ) )
-        )
-
-        ; add extra fabrication layers (bottom)
-        foreach( extraLayer layerMapping->fabrication->B->layers
-            axlVisibleDesign( nil )
-            axlVisibleLayer( extraLayer t )
-            axlClearSelSet()
-            axlSetFindFilter(?enabled list( "noall" "lines" "shapes" "text" ) ?onButtons list( "noall" "lines" "shapes" "text" ) )
-            axlAddSelectAll()
-            elems = axlGetSelSet()
-
-            foreach( elem elems
-
-                unless( elem->parent->refdes
-                    case( elem->objType
-                        (
-                            "path"
-                            segments = elem->segments
-
-                            ; loop though segments of each elem
-                            foreach( segment segments
-                                if( fabricationLayerLinewidth then
-                                    element = parseSegment( segment fabricationLayerLinewidth )
-                                else
-                                    element = parseSegment( segment segment->width )
-                                )
-
-                                if( boundp( 'fabricationBottom ) then
-                                    tconc( fabricationBottom element )
-                                else
-                                    fabricationBottom = tconc( nil element )
-                                )
-                            )
-                        )
-                        (
-                            "shape"
-                            element = createPolygon( elem )
-
-                            if( boundp( 'fabricationBottom ) then
-                                tconc( fabricationBottom element )
-                            else
-                                fabricationBottom = tconc( nil element )
-                            )
-                        )
-                        (
-                            "text"
-                            arg = t
-
-                            if( textsAsSvgPaths then
-                                element = textToSvgPath( elem arg )
-                            else
-                                element = addText( elem arg )
-                            )
-
-                            if( boundp( 'fabricationBottom ) then
-                                tconc( fabricationBottom element )
-                            else
-                                fabricationBottom = tconc( nil element )
-                            )
-                        )
-                        (
-                            t
-                        )
-                    )
-                )
-            )
-            axlClearSelSet()
-            axlSetFindFilter(?enabled list( "all" ) ?onButtons list( "all" ) )
-        )
-
-        ; TOP SILKSCREEN
-        if( boundp( 'silkscreenTop ) then
-            silkscreenTop = strcat(
-                "\"F\": [\n"
-                addIndent( buildString( car( silkscreenTop ) ",\n" ) ) "\n"
-                "]"
-            )
-        else
-            silkscreenTop = "\"F\": []"
-        )
-
-        ; BOTTOM SILKSCREEN
-        if( boundp( 'silkscreenBottom )  then
-            silkscreenBottom = strcat(
-                "\"B\": [\n"
-                addIndent( buildString( car( silkscreenBottom ) ",\n" ) ) "\n"
-                "]"
-                )
-        else
-            silkscreenBottom = "\"B\": []"
-        )
-
-        ; silkscren data in JSON format
-        silkscreen = strcat(
-            "\"silkscreen\": {\n"
-            addIndent( buildString( list( silkscreenTop silkscreenBottom ) ",\n" ) ) "\n"
-            "}"
-            )
-
-        ; TOP ASSEMBLY
-        if( boundp( 'fabricationTop ) then
-            fabricationTop = strcat(
-                "\"F\": [\n"
-                addIndent( buildString( car( fabricationTop ) ",\n" ) ) "\n"
-                "]"
-            )
-        else
-            fabricationTop = "\"F\": []"
-        )
-
-        ; BOTTOM ASSEMBLY
-        if( boundp( 'fabricationBottom )  then
-            fabricationBottom = strcat(
-                "\"B\": [\n"
-                addIndent( buildString( car( fabricationBottom ) ",\n" ) ) "\n"
-                "]"
-            )
-        else
-            fabricationBottom = "\"B\": []"
-        )
-
-        ; fabrication data in JSON format
-        fabrication = strcat( "\"fabrication\": {\n"
-            addIndent( buildString( list( fabricationTop fabricationBottom ) ",\n" ) ) "\n"
-            "}"
-        )
-
-        ; combine silkscreen and fabrication layer in drawings
-        drawings = strcat( "\"drawings\": {\n"
-            addIndent( buildString( list( silkscreen fabrication ) ",\n" ) ) "\n"
-            "}"
-        )
-
-        ; FOOTPRINTS
-        if( boundp( 'footprints ) then
-            footprints = strcat(
-                "\"footprints\": [\n"
-                addIndent( buildString( car( footprints ) ",\n" ) ) "\n"
-                "]"
-            )
-        else
-            footprints = "\"footprints\": []"
-        )
-
-        syms = buildString( list( drawings footprints ) ",\n" )
-    )
-)
-
-procedure( addCopper( exportInnerLayers renderViaHoles )
-    let( ( tracks zones dsn nets layers layer branches children segments track zone element thieving layerName )
-        tracks = makeTable( "tracks" nil )
-        zones = makeTable( "zones" nil )
-
-        dsn = axlDBGetDesign()
-        nets = dsn->nets
-
-        layers = axlSubclassRoute()
-        layers = mapcar( lambda( ( layer ) strcat( "ETCH/" layer ) )  layers )
-
-        ; find the dummy nets
-        axlClearSelSet()
-        noNet = axlSelectByName( "NET" "Dummy" )
-        axlClearSelSet()
-
-        ; append dummy nets to net list, to draw the copper
-        when( noNet
-            nets = nconc( nets noNet )
-        )
-
-        foreach( net nets
-            branches = net->branches
-
-            foreach( branch branches
-                children = branch->children
-
-                foreach( child children
-                    when( exportInnerLayers || child->layer == "ETCH/TOP" || child->layer == "ETCH/BOTTOM" || child->objType == "via"
-                        case( child->objType
-                            (
-                                "path"
-                                segments = child->segments
-
-                                ; loop though segments of each child
-                                foreach( segment segments
-                                    track = parseSegment( segment segment->width t )
-
-                                    if( tracks[ child->layer ] then
-                                        tconc( tracks[ child->layer ] track )
-                                    else
-                                        tracks[ child->layer ] = tconc( nil track )
-                                    )
-                                )
-                            )
-                            (
-                                "pin"
-                            )
-                            (
-                                "shape"
-                                zone = createZone( child )
-
-                                if( zones[ child->layer ] then
-                                    tconc( zones[ child->layer ] zone )
-                                else
-                                    zones[ child->layer ] = tconc( nil zone )
-                                )
-                            )
-                            (
-                                "tee"
-                                ; a tee is only a point, there is nothing to draw
-                            )
-                            (
-                                "via"
-                                foreach( layer layers
-                                    when( exportInnerLayers || layer == "ETCH/TOP" || layer == "ETCH/BOTTOM"
-                                        element = addVia( child layer renderViaHoles )
-
-                                        if( tracks[ layer ] then
-                                            tconc( tracks[ layer ] element )
-                                        else
-                                            tracks[ layer ] = tconc( nil element )
-                                        )
-                                    )
-                                )
-                            )
-                            (
-                                t
-                                printf( "%s was not considered ... \n" child->objType )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-
-        ; Append texts
-        foreach( layer layers
-            when( exportInnerLayers || layer == "ETCH/TOP" || layer == "ETCH/BOTTOM"
-                element = addCopperTexts( layer )
-
-                ; If element is not nil, append it to list
-                when( element
-                    lconc( tracks[ layer ] element )
-                )
-            )
-        )
-
-        ; Add thieving
-        foreach( layer layers
-            when( exportInnerLayers || layer == "ETCH/TOP" || layer == "ETCH/BOTTOM"
-
-                thieving = addThieving( layer )
-
-                when( dtpr( thieving )
-                    if( zones[ layer ] then
-                        lconc( zones[ layer ] car( thieving ) )
-                    else
-                        zones[ layer ] = lconc( nil car( thieving ) )
-                    )
-                )
-            )
-        )
-
-        ; Add non net tracks
-        foreach( layer layers
-            when( exportInnerLayers || layer == "ETCH/TOP" || layer == "ETCH/BOTTOM"
-                elem = addNoNetCopper( layer )
-
-                when( dtpr(  elem )
-                    if( tracks[ layer ] then
-                        lconc( tracks[ layer ] car( elem ) )
-                    else
-                        tracks[ layer ] = lconc( nil car( elem ) )
-                    )
-                )
-            )
-        )
-
-        ; Build strings
-        foreach( layer layers
-
-            ; Set layer name
-            case( layer
-                (
-                    "ETCH/TOP"
-                    layerName = "F"
-                )
-                (
-                    "ETCH/BOTTOM"
-                    layerName = "B"
-                )
-                (
-                    t
-                    layerName = layer
-                )
-            )
-
-            when( exportInnerLayers || layer == "ETCH/TOP" || layer == "ETCH/BOTTOM"
-                ; Add tracks
-                if( tracks[ layer ] then
-                    tracks[ layer ] = strcat(
-                        "\"" layerName "\": [\n"
-                        addIndent( buildString( car( tracks[ layer ] ) ",\n" ) ) "\n"
-                        "]"
-                    )
-                else
-                    tracks[ layer ] = strcat( "\"" layerName "\": []" )
-                )
-
-                ; Add zones
-                if( zones[ layer ] then
-                    zones[ layer ] = strcat(
-                        "\"" layerName "\": [\n"
-                        addIndent( buildString( car( zones[ layer ] ) ",\n" ) ) "\n"
-                        "]"
-                    )
-                else
-                    zones[ layer ] = strcat( "\"" layerName "\": []" )
-                )
-            )
-        )
-
-        ; Make list from table with the second element (key value) only
-        tracks = tableToList( tracks )
-        tracks = mapcar( lambda( ( layer ) cadr( layer ) )  tracks )
-
-        ; Make list from table with the second element (key value) only
-        zones = tableToList( zones )
-        zones = mapcar( lambda( ( layer ) cadr( layer ) )  zones )
-
-        ; track data in JSON format
-        tracks = strcat( "\"tracks\": {\n"
-            addIndent( buildString( tracks ",\n" ) ) "\n"
-            "}"
-        )
-
-        ; track data in JSON format
-        zones = strcat( "\"zones\": {\n"
-            addIndent( buildString( zones ",\n" ) ) "\n"
-            "}"
-        )
-
-        copper = buildString( list( tracks zones ) ",\n" )
-    )
-)
-
-procedure( addNets()
-    let( ( (netList 'unbound ) )
-        dsn = axlDBGetDesign()
-        nets = dsn->nets
-
-        foreach( net nets
-            if( boundp( 'netList ) then
-                tconc( netList strcat( "\"" net->name "\"" ) )
-            else
-                netList = tconc( nil strcat( "\"" net->name "\"" ) )
-            )
-        )
-
-        netList = car( netList )
-        netList = strcat( "\"nets\": [" buildString( netList ", " ) "]" )
-    )
-)
-
-procedure( writeJsonFile( @key ( variant nil ) ( symbols 'unbound ) ( alternateParts 'unbound ) ( exportInnerLayers nil ) ( renderViaHoles nil ) ( textsAsSvgPaths t ) ( excludeDNP nil ) ( pcbLinewidth nil ) ( fabricationLayerLinewidth nil ) ( silkscreenLayerLinewidth nil ) ( margin list( '( 0.0 0.0 ) '( 0.0 0.0 ) ) ) ( rev "" ) ( company "" ) ( layerMapping nil ) )
-    let( ( outPort pcbData )
-
-        ; get working dir
-        workingDir = getWorkingDir()
+procedure( ibomWriteJsonFile( opts variant placed alternateParts )
+    let( ( dsnName fileName jsonDir outFile data )
         dsnName = axlCurrentDesign()
         fileName = dsnName
 
@@ -2853,322 +472,1125 @@ procedure( writeJsonFile( @key ( variant nil ) ( symbols 'unbound ) ( alternateP
             fileName = lowerCase( strcat( fileName "_" variant ) )
         )
 
-        jsonDir = buildString( list( workingDir "json" ) "/" )
-        outFile = strcat( jsonDir "/" fileName ".json" )
+        ; replace characters that are not allowed in file names
+        fileName = pcreReplace( pcreCompile( "[\\\\/:*?\"<>|]" ) fileName "_" 0 )
 
-        ; create directory if not existing
+        jsonDir = ibomOutputDir( opts->outputDir )
         unless( isDir( jsonDir )
             createDir( jsonDir )
         )
 
-        ; check if directory was created successfully
         if( isDir( jsonDir ) then
-            ; open port
-            outPort = outfile( outFile )
+            outFile = strcat( jsonDir "/" fileName ".json" )
+            ibomPadstackCache = makeTable( "padstacks" nil )
+            ibomFloatFormat = sprintf( nil "%%.%df" opts->precision )
 
-            ; check if port exists
-            if( outPort then
-                ; build json string
-                pcbData = strcat( "{\n"
-                    addIndent(
-                        strcat(
-                            "\"spec_version\": 1, \n"
-                            "\"pcbdata\": {\n"
-                            addIndent(
-                                strcat(
-                                    buildString( list(
-                                        addMetadata( dsnName rev company )
-                                        addBoardGeometry( pcbLinewidth margin )
-                                        addSymbols( symbols textsAsSvgPaths excludeDNP fabricationLayerLinewidth silkscreenLayerLinewidth layerMapping )
-                                        )
-                                        ",\n"
-                                    )
-                                    "\n"
-                                )
-                            ) ",\n"
-                            addCopper( exportInnerLayers renderViaHoles ) ",\n"
-                            addNets() "\n"
-                            "},\n"
-                            addComponentTable( symbols alternateParts )
-                            "\n"
-                        )
-                    ) "\n"
-                    "}"
-                )
-
-                ; to prevent fprintf insufficient memory error
-                lines = parseString( pcbData "\n" )
-
-                foreach( line lines
-                    fprintf( outPort line )
-                    fprintf( outPort "\n" )
-                )
-
-                close( outPort )
-                print( "Export complete!" )
-
-            else
-                axlUIConfirm( "Can not open file or write to file ..." 'error )
-                ; error( "Can not open file or write to file ..." )
+            data = jsonObject(
+                "spec_version" 1
+                "pcbdata"      ibomPcbData( opts dsnName placed )
+                "components"   ibomComponents( placed alternateParts opts )
             )
+
+            ; nil is written as [] (empty pads, drawings, attr, ...)
+            jsonEncode( data outFile ?nilAs 'array ?indent "\t"
+                        ?pretty opts->prettyPrint ?floatFormat ibomFloatFormat )
+            printf( "Export complete: %s\n" outFile )
+            outFile
         else
-            ; error( "Directory was not created ..." )
-            axlUIConfirm( "Directory was not created ..." 'error )
-        )
-    )
-)
-
-procedure( getVariantInfo()
-let( (  (   variantFile "Variants.lst" )
-                ( state "findVariant" )
-                pattern inPort currentVariant variantTable alternateParts part partProperties refDes symbols )
-
-        pattern = pcreCompile("[(\")]")
-
-        inPort = infile( variantFile )
-
-        if( inPort then
-
-            variantTable = makeTable( "variantTable" nil )
-            alternateParts = makeTable( "alternateParts" nil )
-            parts = makeTable( "parts" nil )
-            partProperties = makeTable( "partProperties" nil )
-
-            while( gets( line inPort )
-
-                case( state
-                    (
-                        "findVariant"
-                        ; parse for \"
-                        subStrings = parseString( line "\"" )
-
-
-                        when( length( subStrings ) == 3
-                            currentVariant = nth( 1 subStrings )
-                            state = "awaitStartCondition"
-                        )
-                    )
-                    (
-                        "awaitStartCondition"
-                        when( strcmp( line "\t\t(base\n" ) == 0
-                            state = "appendSymbols"
-                            symbols = list()
-                        )
-                    )
-                    (
-                        "appendSymbols"
-                        if( strcmp( line "\t\t)\n" ) == 0 then
-                            state = "awaitEndCondition"
-                        else
-                            ;append symbols to list
-                            symbols = nconc( symbols parseString( line ) )
-                        )
-                    )
-                    (
-                        "awaitEndCondition"
-                        if( strcmp( line "\t)\n" ) == 0 then
-                            ;remove ")" in list
-                            symbols = remove( ")" symbols )
-                            symbols = mapcar( lambda( ( symbol ) pcreReplace( pattern symbol "" 0 ) )  symbols )
-
-                            ; append components to array
-                            variantTable[currentVariant] = symbols
-                            alternateParts[currentVariant] = parts
-
-                            ; initialize parts (again, clear previous values)
-                            parts = makeTable( "parts" nil )
-
-                            state = "findVariant"
-                        else
-                            ; find variant specific information
-                            subStrings = parseString( line )
-                            when( length( subStrings ) > 1
-                                refDes = pcreReplace( pattern nth( 0 subStrings ) "" 0 )
-
-                                foreach( subString subStrings
-                                    ; parse properties
-                                    valueKey = parseString( subString "=" )
-
-                                    when( length(valueKey ) == 2
-                                        partProperties[nth( 0 valueKey )] = pcreReplace( pattern nth( 1 valueKey ) "" 0 )
-                                    )
-                                )
-
-                                ; set part properties, clear properties
-                                parts[refDes] = partProperties
-                                partProperties = makeTable( "partProperties" nil )
-
-                                ; append to symbol list
-                                symbols = nconc( symbols list( nth( 0 subStrings ) ) )
-                            )
-                        )
-                    )
-                    (
-                        t
-                        warn( "I should not be here ... " )
-                    )
-                )
-            )
-            list( variantTable alternateParts )
-        else
-            error( "Can not read from file ... " )
+            axlUIConfirm( sprintf( nil "Directory '%s' could not be created." jsonDir ) 'error )
             nil
         )
     )
 )
 
-procedure( createDefaultConfig( fileName )
-    let( ( config )
-        config = "{\n
-            \"silkscreen\": {\n
-                \"F\": {\n
-                    \"layers\": [\n
-                        \"BOARD GEOMETRY/SILKSCREEN_TOP\",\n
-                        \"PACKAGE GEOMETRY/SILKSCREEN_TOP\",\n
-                        \"REF DES/SILKSCREEN_TOP\",\n
-                        \"COMPONENT VALUE/SILKSCREEN_TOP\"\n
-                    ],\n
-                    \"refdes\": \"REF DES/SILKSCREEN_TOP\",\n
-                    \"value\": \"COMPONENT VALUE/SILKSCREEN_TOP\"\n
-                },\n
-                \"B\": {\n
-                    \"layers\": [\n
-                        \"BOARD GEOMETRY/SILKSCREEN_BOTTOM\",\n
-                        \"PACKAGE GEOMETRY/SILKSCREEN_BOTTOM\",\n
-                        \"REF DES/SILKSCREEN_BOTTOM\",\n
-                        \"COMPONENT VALUE/SILKSCREEN_BOTTOM\"\n
-                    ],\n
-                \"refdes\": \"REF DES/SILKSCREEN_BOTTOM\",\n
-                \"value\": \"COMPONENT VALUE/SILKSCREEN_BOTTOM\"\n
-                }\n
-            },\n
-            \"fabrication\": {\n
-                \"F\": {\n
-                    \"layers\": [\n
-                        \"BOARD GEOMETRY/ASSEMBLY_TOP\",\n
-                        \"PACKAGE GEOMETRY/ASSEMBLY_TOP\",\n
-                        \"REF DES/ASSEMBLY_TOP\",\n
-                        \"COMPONENT VALUE/ASSEMBLY_TOP\"\n
-                    ],\n
-                    \"refdes\": \"REF DES/ASSEMBLY_TOP\",\n
-                    \"value\": \"COMPONENT VALUE/ASSEMBLY_TOP\"\n
-                },\n
-                \"B\": {\n
-                    \"layers\": [\n
-                        \"BOARD GEOMETRY/ASSEMBLY_BOTTOM\",\n
-                        \"PACKAGE GEOMETRY/ASSEMBLY_BOTTOM\",\n
-                        \"REF DES/ASSEMBLY_BOTTOM\",\n
-                        \"COMPONENT VALUE/ASSEMBLY_BOTTOM\"\n
-                    ],\n
-                    \"refdes\": \"REF DES/ASSEMBLY_BOTTOM\",\n
-                    \"value\": \"COMPONENT VALUE/ASSEMBLY_BOTTOM\"\n
-                }\n
-            },\n
-            \"settings\": {\n
-                \"exportInnerLayer\": false,\n
-                \"renderViaHoles\": false,\n
-                \"textAsSvgPaths\": true,\n
-                \"excludeDNP\": false,\n
-                \"pcbLinewidth\": \"design\",\n
-                \"fabricationLayerLinewidth\": \"design\",\n
-                \"silkscreenLayerLinewidth\": \"design\",\n
-                \"marginTop\": 0,\n
-                \"marginRight\": 0,\n
-                \"marginBottom\": 0,\n
-                \"marginLeft\": 0\n
-            }\n
-        }"
+procedure( ibomPcbData( opts dsnName placed )
+    let( ( metadata board symbolData copper )
+        metadata   = ibomMetadata( opts dsnName )
+        board      = ibomBoardGeometry( opts )
+        symbolData = ibomSymbols( opts placed )
+        copper     = ibomCopper( opts )
 
-        outPort = outfile( fileName )
-        fprintf( outPort config )
-        close( outPort )
+        jsonObject(
+            "metadata"   metadata
+            "edges_bbox" car( board )
+            "edges"      cadr( board )
+            "drawings"   car( symbolData )
+            "footprints" cadr( symbolData )
+            "tracks"     car( copper )
+            "zones"      cadr( copper )
+            "nets"       ibomNets()
+        )
     )
 )
 
-procedure( exportJson( @key ( exportInnerLayers nil ) ( renderViaHoles nil ) ( textsAsSvgPaths t ) ( excludeDNP nil ) ( pcbLinewidth nil ) ( fabricationLayerLinewidth nil ) ( silkscreenLayerLinewidth nil ) ( margin list( '( 0.0 0.0 ) '( 0.0 0.0 ) ) ) ( rev "" ) ( company "" ) ( config nil ) )
-    let( ( ( variantFile "Variants.lst" ) visList variantInformation variantSymbolList alternateParts symbols )
 
-        ; get view
-        visList = axlVisibleGet()
+;; ---------------------------------------------------------------------------
+;; Metadata, nets, components
+;; ---------------------------------------------------------------------------
 
-        if( config then
-            config = jsonDecode( config )
-            settings = config->settings
-
-            exportInnerLayers = settings->exportInnerLayers
-            renderViaHoles = settings->renderViaHoles
-            textsAsSvgPaths = settings->textAsSvgPaths
-            excludeDNP = settings->excludeDNP
-            pcbLinewidth = settings->pcbLinewidth
-
-            when(pcbLinewidth == "design"
-                pcbLinewidth = nil
-            )
-
-            ; use design values
-            fabricationLayerLinewidth = settings->fabricationLayerLinewidth
-
-            when(fabricationLayerLinewidth == "design"
-                fabricationLayerLinewidth = nil
-            )
-
-            ; use design values
-            silkscreenLayerLinewidth = settings->silkscreenLayerLinewidth
-
-            ; use design values
-            when(silkscreenLayerLinewidth == "design"
-                silkscreenLayerLinewidth = nil
-            )
-
-            marginTop = settings->marginTop
-            marginRight = settings->marginRight
-            marginBottom = settings->marginBottom
-            marginLeft = settings->marginLeft
-
-            margin = list( list(marginLeft marginBottom) list(marginRight marginTop) )
-        else
-            ; create default config for default layer mapping
-            createDefaultConfig( "ibomExportDefaultConfig.json" )
-            config = jsonDecode( "ibomExportDefaultConfig.json" )
+procedure( ibomMetadata( opts dsnName )
+    let( ( rev tm )
+        ; revision is asked for every file (may differ per variant)
+        rev = opts->rev
+        when( null( rev ) || rev == ""
+            rev = axlUIPrompt( strcat( "Enter revision for " dsnName ":" ) ) || ""
         )
 
-        ; information
-        unless( textsAsSvgPaths
-            warn( "External font_data is used, text may look different ... " )
+        ; company is asked only once
+        when( null( opts->company ) || opts->company == ""
+            opts->company = axlUIPrompt( "Enter company name:" ) || ""
         )
 
-        when( excludeDNP
-            warn( "Outlines and texts of non-placed components are ignored ... \n" )
+        tm = timeToTm( stringToTime( getCurrentTime() ) )
+
+        jsonObject(
+            "title"    upperCase( dsnName )
+            "revision" rev
+            "company"  opts->company
+            "date"     sprintf( nil "%d.%d.%02d" tm->tm_mday tm->tm_mon + 1 mod( tm->tm_year 100 ) )
         )
+    )
+)
 
-        if( isFile( variantFile ) then
-            variantInformation = getVariantInfo()
+procedure( ibomNets()
+    let( ( (names nil) )
+        foreach( net axlDBGetDesign()->nets
+            when( stringp( net->name )
+                names = tconc( names net->name )
+            )
+        )
+        car( names )
+    )
+)
 
-            if( variantInformation then
-                variantSymbolList = car( variantInformation )
-                alternateParts = cadr( variantInformation )
-
-                foreach( variant variantSymbolList
-                    printf( "Exporting .json for variant: %s\n" variant )
-
-                    ; build symbol list
-                    symbols = mapcar( lambda( ( refdes ) axlDBFindByName( 'refdes refdes )->symbol ) variantSymbolList[variant] )
-                    writeJsonFile( ?variant variant ?symbols symbols ?alternateParts alternateParts[variant] ?exportInnerLayers exportInnerLayers ?renderViaHoles renderViaHoles ?textsAsSvgPaths textsAsSvgPaths ?excludeDNP excludeDNP
-                        ?pcbLinewidth pcbLinewidth ?fabricationLayerLinewidth fabricationLayerLinewidth ?silkscreenLayerLinewidth silkscreenLayerLinewidth ?margin margin
-                        ?rev rev ?company company ?layerMapping config )
+procedure( ibomComponents( placed alternateParts opts )
+    let( ( (components nil) refdes props alternate value fields name )
+        foreach( symbol axlDBGetDesign()->symbols
+            refdes = symbol->refdes
+            when( refdes
+                props = when( symbol->component && symbol->component->compdef
+                    axlDBGetProperties( symbol->component->compdef )
                 )
-            else
-                error( "Tables could not be created ... " )
+
+                ; value: alternate part of the variant, else value property
+                alternate = alternateParts && alternateParts[refdes]
+                value = ( alternate && ( alternate[opts->valueProperty] || alternate["VALUE"] ) )
+                        || ibomFindProperty( props opts->valueProperty )
+                value = if( value then ibomPropertyString( value ) else "undefined" )
+
+                fields = makeTable( "extraFields" nil )
+                when( placed && !placed[refdes]
+                    fields["DNP"] = "1"
+                )
+                ; all properties, or only those listed in bom.extraFields
+                foreach( prop props
+                    name = ibomPropertyName( car( prop ) )
+                    when( null( opts->extraFields ) || ibomMemberIgnoreCase( name opts->extraFields )
+                        fields[name] = ibomPropertyString( cadr( prop ) )
+                    )
+                )
+
+                components = tconc( components
+                    jsonObject(
+                        "attr"         ""
+                        "footprint"    symbol->component->package || ""
+                        "layer"        if( symbol->isMirrored then "B" else "F" )
+                        "ref"          refdes
+                        "val"          value
+                        "extra_fields" fields
+                    )
+                )
             )
-        else
-            ; if no variant is available
-            warn( "No variant.lst found, exporting entire design ... ")
-            writeJsonFile( ?exportInnerLayers exportInnerLayers ?renderViaHoles renderViaHoles ?textsAsSvgPaths textsAsSvgPaths
-                ?pcbLinewidth pcbLinewidth ?fabricationLayerLinewidth fabricationLayerLinewidth ?silkscreenLayerLinewidth silkscreenLayerLinewidth ?margin margin
-                ?rev rev ?company company ?layerMapping config )
+        )
+        car( components )
+    )
+)
+
+; value of a property by name (case insensitive)
+procedure( ibomFindProperty( props name )
+    let( ( value )
+        foreach( prop props
+            when( !value && upperCase( ibomPropertyName( car( prop ) ) ) == upperCase( name )
+                value = cadr( prop )
+            )
+        )
+        value
+    )
+)
+
+procedure( ibomMemberIgnoreCase( name names )
+    exists( item names upperCase( item ) == upperCase( name ) )
+)
+
+procedure( ibomPropertyName( name )
+    if( symbolp( name ) then get_pname( name ) else sprintf( nil "%L" name ) )
+)
+
+procedure( ibomPropertyString( value )
+    cond(
+        ( stringp( value ) value )
+        ( fixp( value )    sprintf( nil "%d" value ) )
+        ( floatp( value )  jsonEncodeFloat( value ) )
+        ( t                sprintf( nil "%L" value ) )
+    )
+)
+
+
+;; ---------------------------------------------------------------------------
+;; Board geometry
+;; ---------------------------------------------------------------------------
+
+; -> list( edges_bbox edges )
+procedure( ibomBoardGeometry( opts )
+    let( ( segments extents margin minX minY maxX maxY (edges nil) )
+        ; newer designs: design outline
+        segments = copy( axlDBGetDesign()->designOutline->segments )
+
+        ; lines/shapes on the outline layers (boardOutline.layers)
+        foreach( layer opts->outlineLayers
+            foreach( obj ibomSelectOnLayer( layer '("lines" "shapes") )
+                segments = append( segments obj->segments )
+            )
         )
 
-        ; restore view
-        axlVisibleSet( visList )
+        unless( segments
+            error( "exportJson: no board geometry found\n" )
+        )
+
+        ; board edges
+        foreach( segment segments
+            edges = ibomAdd( edges ibomDrawingSegment( segment opts->pcbLinewidth || segment->width ) )
+        )
+
+        ; cutouts (boardOutline.cutouts)
+        foreach( layer opts->cutoutLayers
+            foreach( cutout axlDBGetShapes( layer )
+                foreach( segment cutout->segments
+                    edges = ibomAdd( edges ibomDrawingSegment( segment opts->pcbLinewidth || segment->width ) )
+                )
+            )
+        )
+
+        ; bounding box; margin = ( ( left bottom ) ( right top ) )
+        ; iBOM y axis is inverted: Allegro top edge -> iBOM min y
+        extents = axlDBGetExtents( segments nil )
+        margin = opts->margin
+        minX = caar( extents ) - caar( margin )
+        maxX = caadr( extents ) + caadr( margin )
+        minY = -cadadr( extents ) - cadadr( margin )
+        maxY = -cadar( extents ) + cadar( margin )
+
+        list(
+            jsonObject( "minx" minX "miny" minY "maxx" maxX "maxy" maxY )
+            car( edges )
+        )
+    )
+)
+
+
+;; ---------------------------------------------------------------------------
+;; Symbols: drawings (silkscreen/fabrication) and footprints
+;; ---------------------------------------------------------------------------
+
+; -> list( drawings footprints )
+procedure( ibomSymbols( opts placed )
+    let( ( mapping targets (footprints nil) exclude )
+        mapping = opts->layerMapping
+
+        ; one target per drawing layer group
+        targets = list(
+            list( nil 'map mapping->silkscreen->F  'linewidth opts->silkscreenLayerLinewidth  'items nil )
+            list( nil 'map mapping->silkscreen->B  'linewidth opts->silkscreenLayerLinewidth  'items nil )
+            list( nil 'map mapping->fabrication->F 'linewidth opts->fabricationLayerLinewidth 'items nil )
+            list( nil 'map mapping->fabrication->B 'linewidth opts->fabricationLayerLinewidth 'items nil )
+        )
+
+        ; symbol graphics
+        foreach( symbol axlDBGetDesign()->symbols
+            when( symbol->refdes
+                footprints = ibomAdd( footprints ibomFootprint( symbol opts ) )
+
+                ; non-placed components can be excluded from the drawings
+                exclude = opts->excludeDNP && placed && !placed[symbol->refdes]
+
+                unless( exclude
+                    foreach( child symbol->children
+                        foreach( target targets
+                            when( member( child->layer target->map->layers )
+                                foreach( element ibomDrawingElements( child opts target->linewidth
+                                                                      target->map->refdes target->map->value )
+                                    target->items = tconc( target->items element )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+        ; board level graphics (not part of a symbol with refdes)
+        foreach( target targets
+            foreach( layer target->map->layers
+                foreach( obj ibomSelectOnLayer( layer '("lines" "shapes" "text") )
+                    unless( obj->parent->refdes
+                        foreach( element ibomDrawingElements( obj opts target->linewidth nil nil )
+                            target->items = tconc( target->items element )
+                        )
+                    )
+                )
+            )
+        )
+
+        list(
+            jsonObject(
+                "silkscreen"  jsonObject( "F" car( nth( 0 targets )->items )
+                                          "B" car( nth( 1 targets )->items ) )
+                "fabrication" jsonObject( "F" car( nth( 2 targets )->items )
+                                          "B" car( nth( 3 targets )->items ) )
+            )
+            car( footprints )
+        )
+    )
+)
+
+; db object (path, shape, polygon, text) -> list of drawing elements
+procedure( ibomDrawingElements( obj opts linewidth refdesLayer valueLayer )
+    let( ( (elements nil) textType )
+        case( obj->objType
+            ( "path"
+                foreach( segment obj->segments
+                    elements = ibomAdd( elements ibomDrawingSegment( segment linewidth || segment->width ) )
+                )
+            )
+            ( ( "shape" "polygon" )
+                elements = ibomAdd( elements ibomPolygon( obj ) )
+            )
+            ( "text"
+                textType = cond(
+                    ( refdesLayer && obj->layer == refdesLayer  "refdes" )
+                    ( valueLayer && obj->layer == valueLayer    "value" )
+                    ( t nil )
+                )
+                elements = ibomAdd( elements ibomTextElement( obj textType ) )
+            )
+        )
+        car( elements )
+    )
+)
+
+procedure( ibomFootprint( symbol opts )
+    let( ( xy angle sizeCenterTop sizeCenterBottom sizeCenter extents
+           xSize ySize center xCenter yCenter corner (pads nil) )
+        xy = symbol->xy
+        angle = float( symbol->rotation )
+
+        ; placement boundaries (placeBound.F / placeBound.B)
+        foreach( child symbol->children
+            when( child->objType == "shape"
+                cond(
+                    ( opts->placeBoundTop && child->layer == opts->placeBoundTop
+                        sizeCenterTop = ibomBoundarySizeCenter( child->segments, xCoord( xy ), -yCoord( xy ), angle )
+                    )
+                    ( opts->placeBoundBottom && child->layer == opts->placeBoundBottom
+                        sizeCenterBottom = ibomBoundarySizeCenter( child->segments, xCoord( xy ), -yCoord( xy ), angle )
+                    )
+                )
+            )
+        )
+
+        ; if boundaries are defined on both layers, combine them
+        sizeCenter = cond(
+            ( sizeCenterTop && sizeCenterBottom  ibomMergeBoundaries( sizeCenterTop sizeCenterBottom ) )
+            ( sizeCenterTop                      sizeCenterTop )
+            ( t                                  sizeCenterBottom )
+        )
+
+        if( sizeCenter then
+            xSize = xCoord( car( sizeCenter ) )
+            ySize = yCoord( car( sizeCenter ) )
+            center = ibomRotateVector( cadr( sizeCenter ), -angle )
+            xCenter = xCoord( center )
+            yCenter = yCoord( center )
+        else
+            ; no boundary: extents of the symbol, centered on its origin
+            extents = axlDBGetExtents( symbol nil )
+            xSize = caadr( extents ) - caar( extents )
+            ySize = cadadr( extents ) - cadar( extents )
+            xCenter = 0.0
+            yCenter = 0.0
+        )
+
+        ; corner of the bounding box relative to the symbol origin
+        corner = ibomRotateVector( list( -xSize / 2.0, -ySize / 2.0 ), -angle )
+
+        foreach( pin symbol->pins
+            foreach( pad ibomPads( pin opts )
+                pads = tconc( pads pad )
+            )
+        )
+
+        jsonObject(
+            "ref"      symbol->refdes
+            "center"   ibomPoint( xy )
+            "bbox"     jsonObject(
+                           "pos"    list( xCoord( xy ) + xCoord( corner ) + xCenter,
+                                          -yCoord( xy ) + yCoord( corner ) + yCenter )
+                           "angle"  angle
+                           "relpos" list( 0.0 0.0 )
+                           "size"   list( float( xSize ) float( ySize ) )
+                       )
+            "pads"     car( pads )
+            "drawings" nil
+            "layer"    if( symbol->isMirrored then "B" else "F" )
+        )
+    )
+)
+
+; size and center of a boundary, relative to the symbol origin and unrotated
+; -> list( list( xSize ySize ) list( xCenter yCenter ) )
+procedure( ibomBoundarySizeCenter( segments xOffset yOffset rotation )
+    let( ( (xs nil) (ys nil) points xy xMin xMax yMin yMax )
+        foreach( segment segments
+            points = if( segment->radius then segment->bBox else segment->startEnd )
+            foreach( point points
+                ; y axis is inverted, rotating by the symbol rotation undoes it
+                xy = ibomRotateVector( list( car( point ) - xOffset, -cadr( point ) - yOffset ), rotation )
+                xs = cons( car( xy ) xs )
+                ys = cons( cadr( xy ) ys )
+            )
+        )
+        when( xs
+            xMin = apply( 'min xs )
+            xMax = apply( 'max xs )
+            yMin = apply( 'min ys )
+            yMax = apply( 'max ys )
+            list(
+                list( xMax - xMin, yMax - yMin )
+                list( ( xMin + xMax ) / 2.0, ( yMin + yMax ) / 2.0 )
+            )
+        )
+    )
+)
+
+; union of two boundaries (size/center pairs)
+procedure( ibomMergeBoundaries( a b )
+    let( ( left right bottom top )
+        left   = min( ibomBoxEdge( a, 0, -1 ), ibomBoxEdge( b, 0, -1 ) )
+        right  = max( ibomBoxEdge( a, 0, 1 ),  ibomBoxEdge( b, 0, 1 ) )
+        bottom = min( ibomBoxEdge( a, 1, -1 ), ibomBoxEdge( b, 1, -1 ) )
+        top    = max( ibomBoxEdge( a, 1, 1 ),  ibomBoxEdge( b, 1, 1 ) )
+        list(
+            list( right - left, top - bottom )
+            list( ( left + right ) / 2.0, ( bottom + top ) / 2.0 )
+        )
+    )
+)
+
+; edge of a size/center box: axis 0 = x, 1 = y; direction -1 = min, 1 = max
+procedure( ibomBoxEdge( sizeCenter axis direction )
+    nth( axis cadr( sizeCenter ) ) + direction * nth( axis car( sizeCenter ) ) / 2.0
+)
+
+
+;; ---------------------------------------------------------------------------
+;; Pads
+;; ---------------------------------------------------------------------------
+
+ibomCustomPadShapes = '( "OCTAGON" "SQUARE" "RECTANGLE" "OBLONG_X" "OBLONG_Y" "SHAPE"
+                         "ROUNDED_RECTANGLE" "CHAMFERED_RECTANGLE" "N_SIDED_POLY" )
+
+; pin -> list of pads (one per outer layer)
+procedure( ibomPads( pin opts )
+    let( ( pos net angle isPinOne padstack padLayers (pads nil) (first t)
+           drill dbLayer pad bBox size shape svgpath element )
+        pos = ibomPoint( pin->xy )
+        net = ibomNetName( pin )
+        angle = float( pin->rotation )
+        isPinOne = member( pin->number opts->pin1Names )
+        padstack = ibomPadstack( pin->name )
+
+        ; outer layers of the padstack; mechanical holes get a zero size pad on top
+        padLayers = setof( layer '("ETCH/TOP" "ETCH/BOTTOM") member( layer padstack->startEnd ) )
+        unless( padLayers
+            padLayers = list( "ETCH/TOP" )
+        )
+
+        foreach( padLayer padLayers
+            ; the drill is only attached to the first pad of a through-hole pin
+            drill = when( first && pin->isThrough
+                ibomDrill( padstack )
+            )
+
+            ; mirrored symbols swap top and bottom
+            dbLayer = if( pin->isMirrored then ibomOppositeLayer( padLayer ) else padLayer )
+
+            pad = axlDBGetPad( pin dbLayer "REGULAR" )
+            bBox = pad && pad->bBox
+            shape = "circle"
+            svgpath = nil
+            size = if( bBox then
+                list( caadr( bBox ) - caar( bBox ), cadadr( bBox ) - cadar( bBox ) )
+            else
+                list( 0.0 0.0 )
+            )
+
+            when( bBox
+                case( pad->figureName
+                    ( "CIRCLE"
+                        shape = "circle"
+                    )
+                    ( "NULL"
+                        ; mechanical pin
+                        size = list( 0.0 0.0 )
+                    )
+                    ( "DONUT"
+                        when( pad->inside
+                            shape = "custom"
+                            svgpath = ibomDonutSvg( pad->inside xCoord( size ) )
+                        )
+                    )
+                    ( t
+                        unless( member( pad->figureName ibomCustomPadShapes )
+                            warn( "exportJson: pad shape %s of %s.%s exported as outline\n"
+                                  pad->figureName pin->parent->refdes pin->number )
+                        )
+                        if( pad->figure then
+                            shape = "custom"
+                            svgpath = ibomSvgFromFigure( pad->figure xCoord( pos ) yCoord( pos ) angle )
+                        else
+                            shape = "rect"
+                        )
+                    )
+                )
+            )
+
+            element = jsonObject(
+                "layers" list( if( dbLayer == "ETCH/TOP" then "F" else "B" ) )
+                "pos"    pos
+                "size"   size
+                "angle"  angle
+                "shape"  shape
+                "net"    net
+                "type"   if( drill then "th" else "smd" )
+            )
+            when( svgpath
+                nconc( element list( "svgpath" svgpath ) )
+            )
+            when( isPinOne
+                nconc( element list( "pin1" 1 ) )
+            )
+            when( drill
+                nconc( element drill )
+            )
+
+            pads = tconc( pads element )
+            first = nil
+        )
+        car( pads )
+    )
+)
+
+; drill information as key/value list for a pad object
+procedure( ibomDrill( padstack )
+    let( ( offset )
+        offset = padstack->drillOffset || list( 0.0 0.0 )
+        append(
+            if( padstack->usage == "Slot" then
+                list( "drillshape" "oblong"
+                      "drillsize"  list( float( padstack->drillSizeWidth ) float( padstack->drillSizeHeight ) ) )
+            else
+                list( "drillshape" "circle"
+                      "drillsize"  list( float( padstack->drillDiameter ) 0.0 ) )
+            )
+            list( "offset" list( float( car( offset ) ) float( cadr( offset ) ) ) )
+        )
+    )
+)
+
+procedure( ibomDonutSvg( innerDiameter outerDiameter )
+    let( ( (outer outerDiameter / 2.0) (inner innerDiameter / 2.0) )
+        strcat(
+            ibomSvgArc( t list( 0.0 0.0 ) list( list( outer 0.0 ) list( outer 0.0 ) ) t outer t )
+            " "
+            ibomSvgArc( t list( 0.0 0.0 ) list( list( inner 0.0 ) list( inner 0.0 ) ) nil inner t )
+        )
+    )
+)
+
+procedure( ibomPadstack( name )
+    unless( ibomPadstackCache
+        ibomPadstackCache = makeTable( "padstacks" nil )
+    )
+    unless( ibomPadstackCache[name]
+        ibomPadstackCache[name] = axlLoadPadstack( name )
+    )
+    ibomPadstackCache[name]
+)
+
+procedure( ibomOppositeLayer( layer )
+    if( layer == "ETCH/TOP" then "ETCH/BOTTOM" else "ETCH/TOP" )
+)
+
+
+;; ---------------------------------------------------------------------------
+;; Copper: tracks, vias, zones
+;; ---------------------------------------------------------------------------
+
+; -> list( tracks zones )
+procedure( ibomCopper( opts )
+    let( ( layers tracks zones nets dummy (trackPairs nil) (zonePairs nil) )
+        layers = setof( layer mapcar( lambda( ( name ) strcat( "ETCH/" name ) ) axlSubclassRoute() )
+                        ibomLayerExported( layer opts ) )
+
+        ; layer -> tconc list of elements
+        tracks = makeTable( "tracks" nil )
+        zones = makeTable( "zones" nil )
+
+        nets = axlDBGetDesign()->nets
+
+        ; dummy nets are drawn too (settings.dummyNetName, "" = none)
+        when( opts->dummyNetName
+            axlClearSelSet()
+            dummy = axlSelectByName( "NET" opts->dummyNetName )
+            axlClearSelSet()
+            when( dummy && listp( dummy )
+                nets = append( nets dummy )
+            )
+        )
+
+        foreach( net nets
+            foreach( branch net->branches
+                foreach( child branch->children
+                    case( child->objType
+                        ( "path"
+                            when( member( child->layer layers )
+                                foreach( segment child->segments
+                                    ibomTableAdd( tracks child->layer ibomTrackSegment( segment nil ) )
+                                )
+                            )
+                        )
+                        ( "shape"
+                            when( member( child->layer layers )
+                                ibomTableAdd( zones child->layer ibomZone( child ) )
+                            )
+                        )
+                        ( "via"
+                            foreach( layer layers
+                                ibomTableAdd( tracks layer ibomVia( child layer opts->renderViaHoles ) )
+                            )
+                        )
+                        ( ( "pin" "tee" )
+                            ; nothing to draw
+                            nil
+                        )
+                        ( t
+                            printf( "exportJson: %s was not considered\n" child->objType )
+                        )
+                    )
+                )
+            )
+        )
+
+        foreach( layer layers
+            when( opts->exportCopperTexts
+                ibomCopperTexts( layer tracks zones )
+            )
+            when( opts->exportThieving
+                ibomThieving( layer zones )
+            )
+            when( opts->exportNoNetCopper
+                ibomNoNetCopper( layer tracks )
+            )
+
+            trackPairs = append( trackPairs list( ibomLayerName( layer ) car( tracks[layer] ) ) )
+            zonePairs = append( zonePairs list( ibomLayerName( layer ) car( zones[layer] ) ) )
+        )
+
+        list(
+            apply( 'jsonObject trackPairs )
+            apply( 'jsonObject zonePairs )
+        )
+    )
+)
+
+procedure( ibomLayerExported( layer opts )
+    opts->exportInnerLayers || layer == "ETCH/TOP" || layer == "ETCH/BOTTOM"
+)
+
+procedure( ibomLayerName( layer )
+    case( layer
+        ( "ETCH/TOP"    "F" )
+        ( "ETCH/BOTTOM" "B" )
+        ( t             layer )
+    )
+)
+
+; via on one layer; nil if the via has no pad there (blind/buried vias)
+procedure( ibomVia( via layer renderViaHole )
+    let( ( pad bBox pos element )
+        pad = axlDBGetPad( via layer "REGULAR" )
+        bBox = pad && pad->bBox
+        when( bBox && pad->figureName != "NULL"
+            pos = ibomPoint( via->xy )
+            element = jsonObject(
+                "start" pos
+                "end"   pos
+                "width" float( abs( caadr( bBox ) - caar( bBox ) ) )
+                "net"   ibomNetName( via )
+            )
+            when( renderViaHole
+                nconc( element list( "drillsize" float( ibomPadstack( via->name )->drillDiameter ) ) )
+            )
+            element
+        )
+    )
+)
+
+procedure( ibomZone( shape )
+    jsonObject(
+        "svgpath"  ibomShapeSvg( shape )
+        "fillrule" "evenodd"
+        "net"      ibomNetName( shape )
+    )
+)
+
+; texts on copper layers
+procedure( ibomCopperTexts( layer tracks zones )
+    let( ( width previous point textBlock )
+        foreach( text axlDBGetDesign()->text
+            when( text->layer == layer
+                textBlock = text->textBlock && axlGetParam( strcat( "paramTextBlock:" text->textBlock ) )
+                if( textBlock then
+                    ; stroke text: one track per line segment
+                    width = float( textBlock->photoWidth )
+                    foreach( pathList axlText2Lines( text )
+                        foreach( path pathList
+                            previous = nil
+                            foreach( segment axlPathGetPathSegs( path )
+                                point = ibomPoint( segment->_endPoint )
+                                when( previous
+                                    ibomTableAdd( tracks layer
+                                        jsonObject( "start" previous "end" point "width" width "net" "" ) )
+                                )
+                                previous = point
+                            )
+                        )
+                    )
+                else
+                    ; true type text has no stroke width: export as filled zone
+                    ibomTableAdd( zones layer
+                        jsonObject( "svgpath" ibomTextSvgPath( text ) "fillrule" "evenodd" "net" "" ) )
+                )
+            )
+        )
+    )
+)
+
+; copper thieving, rendered as zones
+procedure( ibomThieving( layer zones )
+    foreach( group axlDBGetDesign()->groups
+        when( group->type == "THIEVING_GROUP"
+            foreach( groupMember group->groupMembers
+                foreach( pad groupMember->pads
+                    when( pad->figure && pad->layer == layer
+                        ibomTableAdd( zones layer
+                            jsonObject(
+                                "svgpath"  ibomSvgFromFigure( pad->figure 0.0 0.0 0.0 )
+                                "fillrule" "evenodd"
+                                "net"      ""
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+)
+
+; lines on copper layers without net
+procedure( ibomNoNetCopper( layer tracks )
+    foreach( obj ibomSelectOnLayer( layer '("lines") )
+        when( obj->layer == layer
+            foreach( segment obj->segments
+                ibomTableAdd( tracks layer ibomTrackSegment( segment "" ) )
+            )
+        )
+    )
+)
+
+
+;; ---------------------------------------------------------------------------
+;; Segments
+;; ---------------------------------------------------------------------------
+
+; segment of a drawing (edges, silkscreen, fabrication)
+procedure( ibomDrawingSegment( segment width )
+    let( ( angles )
+        width = float( width )
+        case( segment->objType
+            ( "line"
+                jsonObject(
+                    "type"  "segment"
+                    "start" ibomPoint( car( segment->startEnd ) )
+                    "end"   ibomPoint( cadr( segment->startEnd ) )
+                    "width" width
+                )
+            )
+            ( "arc"
+                if( segment->isCircle then
+                    jsonObject(
+                        "type"   "circle"
+                        "start"  ibomPoint( segment->xy )
+                        "radius" float( segment->radius )
+                        "width"  width
+                    )
+                else
+                    angles = ibomArcAngles( segment )
+                    jsonObject(
+                        "type"       "arc"
+                        "start"      ibomPoint( segment->xy )
+                        "radius"     float( segment->radius )
+                        "startangle" car( angles )
+                        "endangle"   cadr( angles )
+                        "width"      width
+                    )
+                )
+            )
+            ( t
+                warn( "exportJson: unknown segment type %L\n" segment->objType )
+                nil
+            )
+        )
+    )
+)
+
+; segment of a copper track; netName nil -> net of the segment
+procedure( ibomTrackSegment( segment netName )
+    let( ( net width angles )
+        net = netName || ibomNetName( segment )
+        width = float( segment->width )
+        case( segment->objType
+            ( "line"
+                jsonObject(
+                    "start" ibomPoint( car( segment->startEnd ) )
+                    "end"   ibomPoint( cadr( segment->startEnd ) )
+                    "width" width
+                    "net"   net
+                )
+            )
+            ( "arc"
+                angles = ibomArcAngles( segment )
+                jsonObject(
+                    "center"     ibomPoint( segment->xy )
+                    "startangle" car( angles )
+                    "endangle"   cadr( angles )
+                    "radius"     float( segment->radius )
+                    "width"      width
+                    "net"        net
+                )
+            )
+            ( t
+                warn( "exportJson: unknown segment type %L\n" segment->objType )
+                nil
+            )
+        )
+    )
+)
+
+; start and end angle of an arc in iBOM coordinates -> list( start end )
+procedure( ibomArcAngles( segment )
+    let( ( center start end angle1 angle2 startAngle endAngle )
+        center = ibomPoint( segment->xy )
+        start  = ibomPoint( car( segment->startEnd ) )
+        end    = ibomPoint( cadr( segment->startEnd ) )
+        angle1 = ibomAngle( center start )
+
+        if( segment->isCircle then
+            list( angle1 angle1 + 360.0 )
+        else
+            angle1 = ibomPositiveAngle( angle1 )
+            angle2 = ibomPositiveAngle( ibomAngle( center end ) )
+
+            if( segment->isClockwise then
+                startAngle = angle1
+                endAngle = angle2
+            else
+                startAngle = angle2
+                endAngle = angle1
+            )
+
+            ; arc is a full circle, but not flagged as one
+            when( startAngle == endAngle
+                startAngle = startAngle + 360.0
+            )
+            list( startAngle endAngle )
+        )
+    )
+)
+
+
+;; ---------------------------------------------------------------------------
+;; Polygons and texts
+;; ---------------------------------------------------------------------------
+
+procedure( ibomPolygon( shape )
+    jsonObject(
+        "type"    "polygon"
+        "filled"  if( shape->fill then 1 else 0 )
+        "width"   float( car( shape->segments )->width || 0.0 )
+        "svgpath" ibomShapeSvg( shape )
+    )
+)
+
+; text as drawing element, always exported as svg path:
+; stroke text with line thickness, true type text as filled outline
+procedure( ibomTextElement( obj textType )
+    let( ( textBlock element )
+        textBlock = obj->textBlock && axlGetParam( strcat( "paramTextBlock:" obj->textBlock ) )
+
+        element = if( textBlock then
+            jsonObject( "svgpath" ibomTextSvgPath( obj ) "thickness" float( textBlock->photoWidth ) )
+        else
+            jsonObject( "svgpath" ibomTextSvgPath( obj ) "fillrule" "evenodd" )
+        )
+
+        ; mark reference designator / value texts
+        case( textType
+            ( "refdes" nconc( element list( "ref" 1 ) ) )
+            ( "value"  nconc( element list( "val" 1 ) ) )
+        )
+        element
+    )
+)
+
+; text outline as svg path
+procedure( ibomTextSvgPath( obj )
+    let( ( (parts nil) first )
+        if( obj->textBlock then
+            ; stroke text: polylines
+            foreach( pathList axlText2Lines( obj )
+                foreach( path pathList
+                    first = t
+                    foreach( segment axlPathGetPathSegs( path )
+                        parts = tconc( parts ibomSvgLine( first list( ibomPoint( segment->_endPoint ) ) ) )
+                        first = nil
+                    )
+                )
+            )
+        else
+            ; true type text: filled polygons with holes
+            foreach( poly axlPolyFromDB( obj )
+                parts = tconc( parts ibomSvgPolygon( poly->vertices ) )
+                foreach( hole poly->holes
+                    parts = tconc( parts ibomSvgPolygon( hole->vertices ) )
+                )
+            )
+        )
+        if( parts then buildString( car( parts ) " " ) else "" )
+    )
+)
+
+
+;; ---------------------------------------------------------------------------
+;; SVG paths
+;; ---------------------------------------------------------------------------
+
+; shape outline plus voids
+procedure( ibomShapeSvg( shape )
+    let( ( (parts nil) )
+        parts = tconc( parts ibomSvgFromSegments( shape->segments ) )
+        foreach( void shape->voids
+            parts = tconc( parts ibomSvgFromSegments( void->segments ) )
+        )
+        buildString( car( parts ) " " )
+    )
+)
+
+; closed path from db segments (lines and arcs)
+procedure( ibomSvgFromSegments( segments )
+    let( ( (parts nil) (first t) start end )
+        foreach( segment segments
+            start = ibomPoint( car( segment->startEnd ) )
+            end   = ibomPoint( cadr( segment->startEnd ) )
+            case( segment->objType
+                ( "arc"
+                    parts = tconc( parts ibomSvgArc( first ibomPoint( segment->xy ) list( start end )
+                                                     segment->isClockwise segment->radius segment->isCircle ) )
+                )
+                ( "line"
+                    parts = tconc( parts ibomSvgLine( first list( start end ) ) )
+                )
+                ( t
+                    warn( "exportJson: unknown segment type %L\n" segment->objType )
+                )
+            )
+            first = nil
+        )
+        strcat( if( parts then buildString( car( parts ) " " ) else "" ) " Z" )
+    )
+)
+
+; closed path from a pad figure, relative to ( xOffset yOffset ), unrotated
+procedure( ibomSvgFromFigure( figure xOffset yOffset rotation )
+    let( ( segments count (index 0) (parts nil) endPoint previous startPoint arcCenter )
+        segments = axlPathGetPathSegs( car( figure ) )
+        count = length( segments )
+
+        foreach( segment segments
+            index = index + 1
+            endPoint = ibomFigurePoint( segment->_endPoint xOffset yOffset rotation )
+
+            if( segment->_arcCenter then
+                ; an arc starts at the end point of the previous segment
+                previous = if( index == 1 then nthelem( count segments ) else nthelem( index - 1 segments ) )
+                startPoint = ibomFigurePoint( previous->_endPoint xOffset yOffset rotation )
+                arcCenter = ibomFigurePoint( segment->_arcCenter xOffset yOffset rotation )
+                parts = tconc( parts ibomSvgArc( index == 1 arcCenter list( startPoint endPoint )
+                                                 segment->_arcClockwise nil startPoint == endPoint ) )
+            else
+                parts = tconc( parts ibomSvgLine( index == 1 list( endPoint ) ) )
+            )
+        )
+        strcat( if( parts then buildString( car( parts ) " " ) else "" ) " Z" )
+    )
+)
+
+; figure point -> iBOM coordinates relative to the pad, rotation undone
+procedure( ibomFigurePoint( xy xOffset yOffset rotation )
+    ibomRotateVector( list( xCoord( xy ) - xOffset, -yCoord( xy ) - yOffset ), rotation )
+)
+
+; closed polygon from vertices ( ( ( x y ) radius ) ... ) in Allegro coordinates
+procedure( ibomSvgPolygon( vertices )
+    let( ( (parts nil) (first t) )
+        foreach( vertex vertices
+            parts = tconc( parts ibomSvgLine( first list( ibomPoint( car( vertex ) ) ) ) )
+            first = nil
+        )
+        parts = tconc( parts "Z" )
+        buildString( car( parts ) " " )
+    )
+)
+
+; "M x y L x y ..." for the first element of a path, "L x y ..." otherwise
+procedure( ibomSvgLine( isFirst points )
+    strcat(
+        if( isFirst then "M " else "L " )
+        buildString( mapcar( 'ibomSvgXY points ) " L " )
+    )
+)
+
+; svg arc command; center and points in iBOM coordinates
+procedure( ibomSvgArc( isFirst center startEnd isClockwise @optional (radius nil) (isCircle nil) )
+    let( ( start end dx dy startAngle endAngle dAngle sweepFlag largeArcFlag path )
+        start = car( startEnd )
+        end = cadr( startEnd )
+
+        ; angles are calculated with the y axis flipped back
+        dx = xCoord( start ) - xCoord( center )
+        dy = yCoord( center ) - yCoord( start )
+        unless( radius
+            radius = sqrt( dx * dx + dy * dy )
+        )
+        startAngle = ibomPositiveAngle( axlRadToDeg( atan2( dy dx ) ) )
+
+        dx = xCoord( end ) - xCoord( center )
+        dy = yCoord( center ) - yCoord( end )
+        endAngle = ibomPositiveAngle( axlRadToDeg( atan2( dy dx ) ) )
+
+        if( isClockwise then
+            sweepFlag = "1"
+            dAngle = if( startAngle > endAngle then startAngle - endAngle else startAngle + 360.0 - endAngle )
+        else
+            sweepFlag = "0"
+            dAngle = if( startAngle > endAngle then endAngle + 360.0 - startAngle else endAngle - startAngle )
+        )
+        largeArcFlag = if( dAngle > 180.0 then "1" else "0" )
+
+        path = if( isFirst then strcat( "M " ibomSvgXY( start ) " A" ) else "A" )
+
+        ; a full circle cannot be one arc command: draw it as two halves
+        when( isCircle
+            end = list( xCoord( center ) - radius, yCoord( center ) )
+        )
+
+        ; A rx ry x-axis-rotation large-arc-flag sweep-flag x y
+        path = buildString( list( path ibomNum( radius ) ibomNum( radius ) "0"
+                                  largeArcFlag sweepFlag ibomSvgXY( end ) ) " " )
+
+        when( isCircle
+            path = buildString( list( path "A" ibomNum( radius ) ibomNum( radius ) "0"
+                                      largeArcFlag sweepFlag ibomSvgXY( start ) ) " " )
+        )
+        path
+    )
+)
+
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+; Allegro point -> iBOM point (y axis inverted)
+procedure( ibomPoint( xy )
+    list( float( xCoord( xy ) ), float( -yCoord( xy ) ) )
+)
+
+procedure( ibomSvgXY( xy )
+    strcat( ibomNum( xCoord( xy ) ) " " ibomNum( yCoord( xy ) ) )
+)
+
+procedure( ibomNum( value )
+    jsonEncodeFloat( value ibomFloatFormat )
+)
+
+; angle of the vector center -> point in degrees
+procedure( ibomAngle( center point )
+    axlRadToDeg( atan2( yCoord( point ) - yCoord( center ), xCoord( point ) - xCoord( center ) ) )
+)
+
+procedure( ibomPositiveAngle( angle )
+    if( angle < 0 then angle + 360.0 else angle )
+)
+
+; rotate a vector around 0:0 by angle (degrees)
+procedure( ibomRotateVector( point angle )
+    let( ( (rad axlDegToRad( angle )) )
+        list(
+            car( point ) * cos( rad ) - cadr( point ) * sin( rad ),
+            car( point ) * sin( rad ) + cadr( point ) * cos( rad )
+        )
+    )
+)
+
+procedure( ibomNetName( obj )
+    let( ( (name obj->net->name) )
+        if( stringp( name ) then name else "" )
+    )
+)
+
+; append element to a tconc structure, nil elements are skipped
+procedure( ibomAdd( items element )
+    if( element then tconc( items element ) else items )
+)
+
+; append element to the tconc structure stored in tbl[key]
+procedure( ibomTableAdd( tbl key element )
+    when( element
+        tbl[key] = tconc( tbl[key] element )
+    )
+)
+
+; select all objects of the given find types on one layer
+procedure( ibomSelectOnLayer( layer findTypes )
+    let( ( objects )
+        axlClearSelSet()
+        axlVisibleDesign( nil )
+        axlVisibleLayer( layer t )
+        axlSetFindFilter( ?enabled cons( "noall" findTypes ) ?onButtons findTypes )
+        axlAddSelectAll()
+        objects = axlGetSelSet()
+        axlClearSelSet()
+        objects
     )
 )

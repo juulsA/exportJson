@@ -17,8 +17,8 @@
                 "REF DES/SILKSCREEN_BOTTOM",
                 "COMPONENT VALUE/SILKSCREEN_BOTTOM"
             ],
-        "refdes": "REF DES/SILKSCREEN_BOTTOM",
-        "value": "COMPONENT VALUE/SILKSCREEN_BOTTOM"
+            "refdes": "REF DES/SILKSCREEN_BOTTOM",
+            "value": "COMPONENT VALUE/SILKSCREEN_BOTTOM"
         }
     },
     "fabrication": {
@@ -43,17 +43,49 @@
             "value": "COMPONENT VALUE/ASSEMBLY_BOTTOM"
         }
     },
+    "boardOutline": {
+        "layers": [
+            "BOARD GEOMETRY/OUTLINE"
+        ],
+        "cutouts": [
+            "BOARD GEOMETRY/CUTOUT"
+        ]
+    },
+    "placeBound": {
+        "F": "PACKAGE GEOMETRY/PLACE_BOUND_TOP",
+        "B": "PACKAGE GEOMETRY/PLACE_BOUND_BOTTOM"
+    },
     "settings": {
-        "exportInnerLayer": false,
-        "renderViaHoles": false,
-        "textAsSvgPaths": true,
+        "exportInnerLayers": false,
+        "renderViaHoles": true,
         "excludeDNP": false,
+        "exportCopperTexts": true,
+        "exportThieving": true,
+        "exportNoNetCopper": true,
         "pcbLinewidth": "design",
         "fabricationLayerLinewidth": "design",
         "silkscreenLayerLinewidth": "design",
         "marginTop": 0.0,
         "marginRight": 0.0,
         "marginBottom": 0.0,
-        "marginLeft": 0.0
+        "marginLeft": 0.0,
+        "precision": 6,
+        "prettyPrint": true,
+        "variantFile": "Variants.lst",
+        "outputDir": "json",
+        "dummyNetName": "Dummy"
+    },
+    "metadata": {
+        "revision": "",
+        "company": ""
+    },
+    "bom": {
+        "valueProperty": "VALUE",
+        "extraFields": [],
+        "pin1Names": [
+            "1",
+            "A",
+            "A1"
+        ]
     }
 }
